@@ -39,6 +39,7 @@ class Socket;
 namespace rdma {
 
 DECLARE_bool(rdma_use_polling);
+DECLARE_bool(rdma_hollow_rc);
 DECLARE_int32(rdma_poller_num);
 DECLARE_bool(rdma_disable_bthread);
 
@@ -81,6 +82,9 @@ private:
 struct RdmaResource {
     RdmaResource* next{nullptr};
     ibv_qp* qp{nullptr};
+    // A private receive SRQ retains the endpoint's existing FIFO/ACK semantics.
+    ibv_srq* hollow_srq{nullptr};
+    uint32_t hollow_srqn{0};
     // For polling mode.
     ibv_cq* polling_cq{nullptr};
     // For event mode.
@@ -211,6 +215,7 @@ private:
     //     0:   success
     //     -1:  failed, errno set
     int SendImm(uint32_t imm);
+    int PostSend(ibv_send_wr* wr, ibv_send_wr** bad);
 
     // Try to send pure ACK to the remote side
     // Arguments:
@@ -323,6 +328,7 @@ private:
 
     // rdma resource
     RdmaResource* _resource;
+    uint32_t _hollow_remote_srqn = 0;
 
     // The number of events requiring ack.
     unsigned int _send_cq_events;

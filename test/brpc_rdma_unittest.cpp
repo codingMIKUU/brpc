@@ -70,6 +70,8 @@ DECLARE_bool(rdma_trace_verbose);
 DECLARE_int32(rdma_memory_pool_max_regions);
 DECLARE_int32(rdma_client_handshake_version);
 DECLARE_bool(rdma_ece);
+DECLARE_bool(rdma_hollow_rc);
+namespace v3_wire { bool ValidRdmaHello(const RdmaHello&); }
 
 extern ibv_cq* (*IbvCreateCq)(ibv_context*, int, void*, ibv_comp_channel*, int);
 extern int (*IbvDestroyCq)(ibv_cq*);
@@ -3569,6 +3571,116 @@ TEST(RdmaInlineDataTest, should_post_inline) {
     EXPECT_FALSE(rdma::ShouldPostInline(true, 1, 0));
 }
 
+namespace {
+static uint32_t captured_hollow_srqn;
+static uint32_t captured_hollow_imm;
+static unsigned captured_hollow_flags;
+static int CaptureHollowSend(ibv_qp*, ibv_send_wr* wr, ibv_send_wr**) {
+    captured_hollow_srqn = wr->qp_type.xrc.remote_srqn;
+    captured_hollow_imm = wr->imm_data;
+    captured_hollow_flags = wr->send_flags;
+    return 0;
+}
+}
+
+TEST_F(RdmaTest, hollow_post_preserves_ack_and_disables_inline) {
+    ibv_context context{};
+    context.ops.post_send = CaptureHollowSend;
+    ibv_qp qp{};
+    qp.context = &context;
+    ibv_srq srq{};
+    rdma::RdmaResource resource;
+    resource.qp = &qp;
+    resource.hollow_srq = &srq;
+    rdma::RdmaEndpoint ep(nullptr);
+    ep._resource = &resource;
+    ep._hollow_remote_srqn = 321;
+    ibv_send_wr wr{};
+    wr.opcode = IBV_WR_SEND_WITH_IMM;
+    wr.imm_data = butil::HostToNet32(19);
+    wr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_SOLICITED | IBV_SEND_INLINE;
+    wr.wr_id = 7;
+    ibv_send_wr* bad = nullptr;
+    EXPECT_EQ(0, ep.PostSend(&wr, &bad));
+    EXPECT_EQ(321u, captured_hollow_srqn);
+    EXPECT_EQ(butil::HostToNet32(19), captured_hollow_imm);
+    EXPECT_EQ(static_cast<unsigned>(IBV_SEND_SIGNALED | IBV_SEND_SOLICITED),
+              captured_hollow_flags);
+    EXPECT_EQ(7u, wr.wr_id);
+    ep._resource = nullptr;
+    resource.qp = nullptr;
+    resource.hollow_srq = nullptr;
+}
+
+TEST_F(RdmaTest, ordinary_post_keeps_inline_and_route_unchanged) {
+    ibv_context context{};
+    context.ops.post_send = CaptureHollowSend;
+    ibv_qp qp{};
+    qp.context = &context;
+    rdma::RdmaResource resource;
+    resource.qp = &qp;
+    rdma::RdmaEndpoint ep(nullptr);
+    ep._resource = &resource;
+    ibv_send_wr wr{};
+    wr.opcode = IBV_WR_SEND_WITH_IMM;
+    wr.imm_data = butil::HostToNet32(11);
+    wr.send_flags = IBV_SEND_INLINE;
+    ibv_send_wr* bad = nullptr;
+    EXPECT_EQ(0, ep.PostSend(&wr, &bad));
+    EXPECT_EQ(0u, captured_hollow_srqn);
+    EXPECT_EQ(butil::HostToNet32(11), captured_hollow_imm);
+    EXPECT_EQ(static_cast<unsigned>(IBV_SEND_INLINE), captured_hollow_flags);
+    ep._resource = nullptr;
+    resource.qp = nullptr;
+}
+
+TEST_F(RdmaTest, hollow_failed_init_cleanup_tolerates_missing_poller_group) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_use_polling = true;
+    rdma::RdmaEndpoint::PollingModeRelease(1000000);
+}
+
+TEST_F(RdmaTest, hollow_v3_requires_valid_srq_and_abi) {
+    rdma::RdmaHello hello = MakeValidV3Hello();
+    hello.set_hollow_rc(true);
+    EXPECT_FALSE(rdma::v3_wire::ValidRdmaHello(hello));
+    hello.set_hollow_srqn(123);
+    hello.set_hollow_abi(2);
+    EXPECT_TRUE(rdma::v3_wire::ValidRdmaHello(hello));
+    hello.set_qp_num(0);  // Virtual QPN zero is valid; the SRQN is the route.
+    EXPECT_TRUE(rdma::v3_wire::ValidRdmaHello(hello));
+    hello.set_hollow_abi(3);
+    EXPECT_FALSE(rdma::v3_wire::ValidRdmaHello(hello));
+    hello.set_hollow_abi(2);
+    hello.set_hollow_srqn(0);
+    EXPECT_FALSE(rdma::v3_wire::ValidRdmaHello(hello));
+    hello.set_hollow_srqn(0x1000000);
+    EXPECT_FALSE(rdma::v3_wire::ValidRdmaHello(hello));
+}
+
+TEST_F(RdmaTest, ordinary_v3_rejects_hollow_route_metadata) {
+    rdma::RdmaHello hello = MakeValidV3Hello();
+    EXPECT_TRUE(rdma::v3_wire::ValidRdmaHello(hello));
+    hello.set_hollow_srqn(42);
+    EXPECT_FALSE(rdma::v3_wire::ValidRdmaHello(hello));
+    hello.clear_hollow_srqn();
+    hello.set_hollow_abi(2);
+    EXPECT_FALSE(rdma::v3_wire::ValidRdmaHello(hello));
+}
+
+TEST_F(RdmaTest, hollow_forces_v3_and_rejects_plain_rc_peer) {
+    const bool saved = rdma::FLAGS_rdma_hollow_rc;
+    rdma::FLAGS_rdma_hollow_rc = true;
+    EXPECT_EQ(3, rdma::CreateClientHandshake(nullptr)->ProtocolVersion());
+    // Transport validation happens before allocating or touching hardware.
+    rdma::RdmaEndpoint ep(nullptr);
+    rdma::ParsedHello remote{};
+    errno = 0;
+    EXPECT_EQ(-1, ep.BringUpQp(remote, false));
+    EXPECT_EQ(EPROTO, errno);
+    rdma::FLAGS_rdma_hollow_rc = saved;
+}
+
 #endif  // if BRPC_WITH_RDMA
 
 int main(int argc, char* argv[]) {
@@ -3583,6 +3695,7 @@ int main(int argc, char* argv[]) {
         rdma::g_rdma_available.store(true, butil::memory_order_relaxed);
         rdma::g_skip_rdma_init = true;
     }
+
 #endif  // if BRPC_WITH_RDMA
     return RUN_ALL_TESTS();
 }

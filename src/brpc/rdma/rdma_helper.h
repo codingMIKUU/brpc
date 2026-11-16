@@ -50,6 +50,10 @@ uint32_t RegisterMemoryForRdma(void* buf, size_t len);
 // Deregister the given memory
 void DeregisterMemoryForRdma(void* buf);
 
+// Bind the Hollow PD/XRCD before registering any application memory.
+// A normal RC build performs no additional work here.
+int InitializeHollowRdma();
+
 // Get global RDMA context
 ibv_context* GetRdmaContext();
 

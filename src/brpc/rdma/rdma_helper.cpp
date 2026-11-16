@@ -17,6 +17,7 @@
 
 #if BRPC_WITH_RDMA
 
+#include <algorithm>
 #include <dlfcn.h>                                // dlopen
 #include <pthread.h>
 #include <stdlib.h>
@@ -63,6 +64,7 @@ ibv_qp* (*IbvCreateQp)(ibv_pd*, ibv_qp_init_attr*) = nullptr;
 int (*IbvModifyQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask) = nullptr;
 int (*IbvQueryQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask, ibv_qp_init_attr*) = nullptr;
 int (*IbvDestroyQp)(ibv_qp*) = nullptr;
+int (*IbvDestroySrq)(ibv_srq*) = nullptr;
 ibv_comp_channel* (*IbvCreateCompChannel)(ibv_context*) = nullptr;
 int (*IbvDestroyCompChannel)(ibv_comp_channel*) = nullptr;
 ibv_mr* (*IbvRegMr)(ibv_pd*, void*, size_t, int) = nullptr;
@@ -394,6 +396,7 @@ static int ReadRdmaDynamicLib() {
     LoadSymbol(g_handle_ibverbs, IbvModifyQp, "ibv_modify_qp");
     LoadSymbol(g_handle_ibverbs, IbvQueryQp, "ibv_query_qp");
     LoadSymbol(g_handle_ibverbs, IbvDestroyQp, "ibv_destroy_qp");
+    LoadSymbol(g_handle_ibverbs, IbvDestroySrq, "ibv_destroy_srq");
     LoadSymbol(g_handle_ibverbs, IbvCreateCompChannel, "ibv_create_comp_channel");
     LoadSymbol(g_handle_ibverbs, IbvDestroyCompChannel, "ibv_destroy_comp_channel");
     LoadSymbol(g_handle_ibverbs, IbvRegMr, "ibv_reg_mr");
@@ -556,6 +559,16 @@ static void GlobalRdmaInitializeOrDieImpl() {
         g_max_sge = attr.max_sge;
     }
     g_vendor_id = attr.vendor_id;
+
+    // Hollow changes the effective hardware PD. Bind it BEFORE creating MRs.
+    if (InitializeHollowRdma() != 0) {
+        PLOG(ERROR) << "Fail to initialize Hollow RDMA";
+        ExitWithError();
+    }
+    if (FLAGS_rdma_hollow_rc) {
+        // One shared-SQ slot is a 64-byte BB: ctrl + XRC + at most two SGEs.
+        g_max_sge = std::min(g_max_sge, 2);
+    }
 
     // Initialize RDMA memory pool (block_pool)
     butil::SetDefaultBlockSize(GetRdmaBlockSize());

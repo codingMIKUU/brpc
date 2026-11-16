@@ -283,7 +283,16 @@ bool ValidRdmaHello(const RdmaHello& msg) {
         return false;
     }
     // qp_num == 0 only happens in UT (no real QP allocated).
-    if (msg.qp_num() == 0 && !g_skip_rdma_init) {
+    if (msg.qp_num() == 0 && !g_skip_rdma_init && !msg.hollow_rc()) {
+        return false;
+    }
+    if (msg.hollow_rc()) {
+        if (!msg.has_hollow_srqn() || msg.hollow_srqn() == 0 ||
+            msg.hollow_srqn() > 0xffffffU || !msg.has_hollow_abi() ||
+            msg.hollow_abi() != 2) {
+            return false;
+        }
+    } else if (msg.has_hollow_srqn() || msg.has_hollow_abi()) {
         return false;
     }
     // Validate MTU: must be a valid ibv_mtu enum value (IBV_MTU_256..IBV_MTU_4096)
@@ -296,6 +305,11 @@ bool ValidRdmaHello(const RdmaHello& msg) {
 }
 
 void FillLocalRdmaHello(const RdmaEndpoint* ep, RdmaHello* msg) {
+    if (FLAGS_rdma_hollow_rc && ep->_resource) {
+        msg->set_hollow_rc(true);
+        msg->set_hollow_srqn(ep->_resource->hollow_srqn);
+        msg->set_hollow_abi(2);
+    }
     msg->set_block_size(g_rdma_recv_block_size);
     msg->set_sq_size(ep->_sq_size);
     msg->set_rq_size(ep->_rq_size);
@@ -388,6 +402,8 @@ void TranslateHello(const RdmaHello& msg, ParsedHello* out) {
     out->lid = static_cast<uint16_t>(msg.lid());
     fast_memcpy(out->gid.raw, msg.gid().data(), sizeof(out->gid.raw));
     out->qp_num = msg.qp_num();
+    out->hollow_rc = msg.hollow_rc();
+    out->hollow_srqn = msg.hollow_srqn();
     if (FLAGS_rdma_ece && msg.has_ece()) {
         ibv_ece ece;
         ece.vendor_id = msg.ece().vendor_id();
@@ -512,6 +528,9 @@ int RdmaHandshakeServerV3::SendLocalHello() {
 }
 
 std::unique_ptr<RdmaHandshake> CreateClientHandshake(RdmaEndpoint* ep) {
+    if (FLAGS_rdma_hollow_rc) {
+        return std::unique_ptr<RdmaHandshake>(new RdmaHandshakeClientV3(ep));
+    }
     switch (FLAGS_rdma_client_handshake_version) {
     case 3:
         return std::unique_ptr<RdmaHandshake>(new RdmaHandshakeClientV3(ep));

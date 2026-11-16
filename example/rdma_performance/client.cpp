@@ -38,6 +38,8 @@ DEFINE_int32(expected_qps, 0, "The expected QPS");
 DEFINE_int32(max_thread_num, 16, "The max number of threads are used");
 DEFINE_int32(attachment_size, -1, "Attachment size is used (in Bytes)");
 DEFINE_bool(echo_attachment, false, "Select whether attachment should be echo");
+DEFINE_bool(independent_connections, false, "Give each test object its own connection group");
+DEFINE_bool(verify_payload, false, "Verify echoed attachments (correctness tests only)");
 DEFINE_string(connection_type, "single", "Connection type of the channel");
 DEFINE_string(protocol, "baidu_std", "Protocol type.");
 DEFINE_string(servers, "0.0.0.0:8002+0.0.0.0:8002", "IP Address of servers");
@@ -55,14 +57,15 @@ butil::atomic<uint64_t> g_total_bytes;
 butil::atomic<uint64_t> g_total_cnt;
 std::vector<std::string> g_servers;
 int rr_index = 0;
-volatile bool g_stop = false;
+butil::atomic<bool> g_stop(false);
+butil::atomic<int> g_rpc_errors(0);
 
 butil::atomic<int64_t> g_token(10000);
 
 static void* GenerateToken(void* arg) {
     int64_t start_time = butil::monotonic_time_ns();
     int64_t accumulative_token = g_token.load(butil::memory_order_relaxed);
-    while (!g_stop) {
+    while (!g_stop.load(butil::memory_order_acquire)) {
         bthread_usleep(100000);
         int64_t now = butil::monotonic_time_ns();
         if (accumulative_token * 1000000000 / (now - start_time) < FLAGS_expected_qps) {
@@ -82,6 +85,7 @@ public:
         , _start_time(0)
         , _iterations(0)
         , _stop(false)
+        , _outstanding(0)
     {
         if (attachment_size > 0) {
             _addr = malloc(attachment_size);
@@ -98,7 +102,10 @@ public:
         delete _channel;
     }
 
-    inline bool IsStop() { return _stop; }
+    inline bool IsStop() {
+        return _stop.load(butil::memory_order_acquire) &&
+               _outstanding.load(butil::memory_order_acquire) == 0;
+    }
 
     int Init() {
         brpc::ChannelOptions options;
@@ -107,6 +114,9 @@ public:
         options.connection_type = FLAGS_connection_type;
         options.timeout_ms = FLAGS_rpc_timeout_ms;
         options.max_retry = 0;
+        if (FLAGS_independent_connections) {
+            options.connection_group = "rdma-perf-" + std::to_string(rr_index);
+        }
         std::string server = g_servers[(rr_index++) % g_servers.size()];
         _channel = new brpc::Channel();
         if (_channel->Init(server.c_str(), &options) != 0) {
@@ -130,9 +140,13 @@ public:
         brpc::Controller* cntl;
         test::PerfTestResponse* resp;
         PerformanceTest* test;
+        ~RespClosure() { test->_outstanding.fetch_sub(1, butil::memory_order_release); }
     };
 
     void SendRequest() {
+        if (_stop.load(butil::memory_order_acquire)) {
+            return;
+        }
         if (FLAGS_expected_qps > 0) {
             while (g_token.load(butil::memory_order_relaxed) <= 0) {
                 bthread_usleep(10);
@@ -146,20 +160,31 @@ public:
         request.set_echo_attachment(_echo_attachment);
         closure->cntl->request_attachment().append(_attachment);
         closure->test = this;
+        _outstanding.fetch_add(1, butil::memory_order_relaxed);
         google::protobuf::Closure* done = brpc::NewCallback(&HandleResponse, closure);
         test::PerfTestService_Stub stub(_channel);
         stub.Test(closure->cntl, &request, closure->resp, done);
     }
 
     static void HandleResponse(RespClosure* closure) {
+        std::unique_ptr<RespClosure> closure_guard(closure);
         std::unique_ptr<brpc::Controller> cntl_guard(closure->cntl);
         std::unique_ptr<test::PerfTestResponse> response_guard(closure->resp);
         if (closure->cntl->Failed()) {
             LOG(ERROR) << "RPC call failed: " << closure->cntl->ErrorText();
-            closure->test->_stop = true;
+            g_rpc_errors.fetch_add(1, butil::memory_order_relaxed);
+            closure->test->_stop.store(true, butil::memory_order_release);
             return;
         }
 
+        if (FLAGS_verify_payload && closure->test->_echo_attachment &&
+            closure->cntl->response_attachment().to_string() !=
+                closure->test->_attachment.to_string()) {
+            LOG(ERROR) << "Echoed attachment differs from request";
+            g_rpc_errors.fetch_add(1, butil::memory_order_relaxed);
+            closure->test->_stop.store(true, butil::memory_order_release);
+            return;
+        }
         g_latency_recorder << closure->cntl->latency_us();
         if (closure->resp->cpu_usage().size() > 0) {
             g_server_cpu_recorder << atof(closure->resp->cpu_usage().c_str()) * 100;
@@ -170,11 +195,11 @@ public:
         cntl_guard.reset(nullptr);
         response_guard.reset(nullptr);
 
-        if (closure->test->_iterations == 0 && FLAGS_test_iterations > 0) {
-            closure->test->_stop = true;
+        if (FLAGS_test_iterations > 0 &&
+            closure->test->_iterations.fetch_sub(1, butil::memory_order_relaxed) <= 1) {
+            closure->test->_stop.store(true, butil::memory_order_release);
             return;
         }
-        --closure->test->_iterations;
         uint64_t last = g_last_time.load(butil::memory_order_relaxed);
         uint64_t now = butil::cpuwide_time_us();
         if (now > last && now - last > 100000) {
@@ -184,7 +209,7 @@ public:
             }
         }
         if (now - closure->test->_start_time > FLAGS_test_seconds * 1000000u) {
-            closure->test->_stop = true;
+            closure->test->_stop.store(true, butil::memory_order_release);
             return;
         }
         closure->test->SendRequest();
@@ -206,17 +231,13 @@ private:
     void* _addr;
     brpc::Channel* _channel;
     uint64_t _start_time;
-    uint32_t _iterations;
-    volatile bool _stop;
+    butil::atomic<int64_t> _iterations;
+    butil::atomic<bool> _stop;
+    butil::atomic<int> _outstanding;
     butil::IOBuf _attachment;
     bool _echo_attachment;
 };
 
-static void* DeleteTest(void* arg) {
-    PerformanceTest* test = (PerformanceTest*)arg;
-    delete test;
-    return nullptr;
-}
 
 void Test(int thread_num, int attachment_size) {
     std::cout << "[Threads: " << thread_num
@@ -237,9 +258,11 @@ void Test(int thread_num, int attachment_size) {
     }
     uint64_t start_time = butil::cpuwide_time_us();
     bthread_t tid[thread_num];
+    bthread_t token_tid = 0;
+    g_stop.store(false, butil::memory_order_release);
+    g_token.store(10000, butil::memory_order_relaxed);
     if (FLAGS_expected_qps > 0) {
-        bthread_t tid;
-        bthread_start_background(&tid, &BTHREAD_ATTR_NORMAL, GenerateToken, nullptr);
+        bthread_start_background(&token_tid, &BTHREAD_ATTR_NORMAL, GenerateToken, nullptr);
     }
     for (int k = 0; k < thread_num; ++k) {
         bthread_start_background(&tid[k], &BTHREAD_ATTR_NORMAL,
@@ -265,9 +288,13 @@ void Test(int thread_num, int attachment_size) {
     } else {
         std::cout << " Throughput: " << throughput << "MB/s" << std::endl;
     }
-    g_stop = true;
+    g_stop.store(true, butil::memory_order_release);
+    if (FLAGS_expected_qps > 0) {
+        bthread_join(token_tid, nullptr);
+    }
     for (int k = 0; k < thread_num; ++k) {
-        bthread_start_background(&tid[k], &BTHREAD_ATTR_NORMAL, DeleteTest, tests[k]);
+        bthread_join(tid[k], nullptr);
+        delete tests[k];  // All response callbacks have drained in IsStop().
     }
 }
 
@@ -308,7 +335,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    return 0;
+    return g_rpc_errors.load(butil::memory_order_relaxed) ? 1 : 0;
 }
 
 #else

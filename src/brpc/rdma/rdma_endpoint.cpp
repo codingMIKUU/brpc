@@ -17,6 +17,9 @@
 
 #if BRPC_WITH_RDMA
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <algorithm>                            // std::min
 #include <gflags/gflags.h>
 #include "butil/fd_utility.h"
@@ -50,6 +53,7 @@ extern ibv_qp* (*IbvCreateQp)(ibv_pd*, ibv_qp_init_attr*);
 extern int (*IbvModifyQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask);
 extern int (*IbvQueryQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask, ibv_qp_init_attr*);
 extern int (*IbvDestroyQp)(ibv_qp*);
+extern int (*IbvDestroySrq)(ibv_srq*);
 extern int (*IbvQueryEce)(ibv_qp*, ibv_ece*);
 extern int (*IbvSetEce)(ibv_qp*, ibv_ece*);
 extern bool g_skip_rdma_init;
@@ -68,6 +72,9 @@ DEFINE_int32(rdma_prepared_qp_cnt, 1024, "Initial count of prepared QP.");
 DEFINE_bool(rdma_trace_verbose, false, "Print log message verbosely");
 BRPC_VALIDATE_GFLAG(rdma_trace_verbose, brpc::PassValidate);
 DEFINE_bool(rdma_use_polling, false, "Use polling mode for RDMA.");
+DEFINE_bool(rdma_hollow_rc, false, "Use Hollow RC (custom verbs ABI, v3, polling required)");
+DEFINE_string(rdma_hollow_xrcd_path, "", "Shared XRCD file; empty selects a per-user/device file in /dev/shm");
+DEFINE_int32(rdma_hollow_send_timeout_ms, 2000, "Maximum wait for Hollow shared-SQ backpressure");
 DEFINE_int32(rdma_poller_num, 1, "Poller number in RDMA polling mode.");
 DEFINE_bool(rdma_poller_yield, false, "Yield thread in RDMA polling mode.");
 DEFINE_bool(rdma_disable_bthread, false, "Disable bthread in RDMA");
@@ -109,10 +116,91 @@ extern const uint16_t MIN_BLOCK_SIZE = 1024;
 
 static butil::Mutex* g_rdma_resource_mutex = nullptr;
 static RdmaResource* g_rdma_resource_list = nullptr;
+static ibv_xrcd* g_hollow_xrcd = nullptr;
+static int g_hollow_xrcd_fd = -1;
+// Keep the device's shared PD/XRCD alive even with zero connected endpoints.
+static RdmaResource* g_hollow_anchor = nullptr;
+
+static ibv_srq* CreateHollowSrq(ibv_cq* cq, uint32_t depth) {
+#if defined(IBV_HOLLOW_RC_ABI_VERSION) && IBV_HOLLOW_RC_ABI_VERSION == 2
+    ibv_srq_init_attr_ex attr{};
+    attr.comp_mask = IBV_SRQ_INIT_ATTR_TYPE | IBV_SRQ_INIT_ATTR_PD |
+                     IBV_SRQ_INIT_ATTR_XRCD | IBV_SRQ_INIT_ATTR_CQ;
+    attr.srq_type = IBV_SRQT_XRC;
+    attr.hollow_rc = 1;
+    attr.pd = GetRdmaPd();
+    attr.xrcd = g_hollow_xrcd;
+    attr.cq = cq;
+    attr.attr.max_wr = depth;
+    attr.attr.max_sge = 1;
+    return ibv_create_srq_ex(GetRdmaContext(), &attr);
+#else
+    errno = ENOTSUP;
+    return nullptr;
+#endif
+}
+
+int InitializeHollowRdma() {
+    if (!FLAGS_rdma_hollow_rc) {
+        return 0;
+    }
+#if defined(IBV_HOLLOW_RC_ABI_VERSION) && IBV_HOLLOW_RC_ABI_VERSION == 2
+    if (!FLAGS_rdma_use_polling || FLAGS_rdma_hollow_send_timeout_ms <= 0) {
+        LOG(ERROR) << "Hollow requires --rdma_use_polling=true and a positive send timeout";
+        errno = EINVAL;
+        return -1;
+    }
+    // The matching provider captures this policy in each logical QP.
+    if (setenv("MLX5_HOLLOW_RC_ORDERED", "1", 1) != 0) {
+        return -1;
+    }
+    std::string path = FLAGS_rdma_hollow_xrcd_path;
+    if (path.empty()) {
+        path = "/dev/shm/brpc-hollow-" + std::to_string(getuid()) + "-" +
+               GetRdmaContext()->device->name;
+    }
+    g_hollow_xrcd_fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (g_hollow_xrcd_fd < 0) {
+        return -1;
+    }
+    struct stat st{};
+    if (fstat(g_hollow_xrcd_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        errno = EACCES;
+        return -1;
+    }
+    ibv_xrcd_init_attr xrcd_attr{};
+    xrcd_attr.comp_mask = IBV_XRCD_INIT_ATTR_FD | IBV_XRCD_INIT_ATTR_OFLAGS;
+    xrcd_attr.fd = g_hollow_xrcd_fd;
+    xrcd_attr.oflags = O_CREAT;
+    g_hollow_xrcd = ibv_open_xrcd(GetRdmaContext(), &xrcd_attr);
+    if (!g_hollow_xrcd) {
+        return -1;
+    }
+    g_hollow_anchor = new RdmaResource;
+    g_hollow_anchor->polling_cq = IbvCreateCq(GetRdmaContext(), 1, nullptr, nullptr, 0);
+    if (!g_hollow_anchor->polling_cq) {
+        return -1;
+    }
+    g_hollow_anchor->hollow_srq = CreateHollowSrq(g_hollow_anchor->polling_cq, 1);
+    if (!g_hollow_anchor->hollow_srq) {
+        return -1;
+    }
+    LOG(INFO) << "HOLLOW_RC enabled: ABI=" << IBV_HOLLOW_RC_ABI_VERSION
+              << " ordered=1 receive=per-connection-XRC-SRQ xrcd=" << path;
+    return 0;
+#else
+    LOG(ERROR) << "Hollow requires building with custom verbs headers (ABI 2)";
+    errno = ENOTSUP;
+    return -1;
+#endif
+}
 
 RdmaResource::~RdmaResource() {
     if (nullptr != qp) {
         IbvDestroyQp(qp);
+    }
+    if (hollow_srq != nullptr) {
+        IbvDestroySrq(hollow_srq);
     }
     if (nullptr != polling_cq) {
         IbvDestroyCq(polling_cq);
@@ -189,6 +277,7 @@ void RdmaEndpoint::Reset() {
     _rbuf_data.clear();
     _input_processor.Reset();
     _remote_recv_block_size = 0;
+    _hollow_remote_srqn = 0;
     _accumulated_ack = 0;
     _unsolicited = 0;
     _unsolicited_bytes = 0;
@@ -474,6 +563,7 @@ int RdmaEndpoint::WriteToFd(butil::IOBuf* data) {
 
 void RdmaEndpoint::ApplyRemoteHello(const ParsedHello& remote) {
     _remote_recv_block_size = remote.block_size;
+    _hollow_remote_srqn = remote.hollow_srqn;
     _local_window_capacity = std::min(_sq_size, remote.rq_size) - RESERVED_WR_NUM;
     _remote_window_capacity = std::min(_rq_size, remote.sq_size) - RESERVED_WR_NUM;
     _sq_imm_window_size = RESERVED_WR_NUM;
@@ -517,6 +607,11 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
     if (ep->AllocateResources() < 0) {
         PLOG(WARNING) << "Fail to allocate rdma resources, fallback to tcp:"
                       << s->description();
+        if (FLAGS_rdma_hollow_rc) {
+            s->SetFailed(errno ? errno : ERDMA, "Hollow resource allocation failed");
+            ep->_state.store(FAILED, butil::memory_order_relaxed);
+            return nullptr;
+        }
         errno = 0;
         rdma_transport->_rdma_state = RdmaTransport::RDMA_OFF;
         ep->_state.store(FALLBACK_TCP, butil::memory_order_release);
@@ -549,6 +644,12 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         return nullptr;
     }
 
+    if ((r == RemoteHelloResult::NEGOTIATED && remote.hollow_rc != FLAGS_rdma_hollow_rc) ||
+        (FLAGS_rdma_hollow_rc && r != RemoteHelloResult::NEGOTIATED)) {
+        s->SetFailed(EPROTO, "Hollow/RC peer mismatch or unsupported Hollow handshake");
+        ep->_state.store(FAILED, butil::memory_order_relaxed);
+        return nullptr;
+    }
     if (r != RemoteHelloResult::NEGOTIATED) {
         LOG(WARNING) << "Fail to negotiate with server, fallback to tcp:"
                      << s->description();
@@ -565,6 +666,11 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         }
     }
 
+    if (FLAGS_rdma_hollow_rc && rdma_transport->_rdma_state != RdmaTransport::RDMA_ON) {
+        s->SetFailed(errno ? errno : ERDMA, "Hollow QP bring-up failed; TCP fallback disabled");
+        ep->_state.store(FAILED, butil::memory_order_relaxed);
+        return nullptr;
+    }
     // Send ACK message to server
     ep->_state.store(C_ACK_SEND, butil::memory_order_relaxed);
     bool rdma_on = rdma_transport->_rdma_state == RdmaTransport::RDMA_ON;
@@ -582,6 +688,9 @@ void* RdmaEndpoint::ProcessHandshakeAtClient(void* arg) {
 
     if (rdma_transport->_rdma_state == RdmaTransport::RDMA_ON) {
         ep->_state.store(ESTABLISHED, butil::memory_order_release);
+        LOG_IF(INFO, FLAGS_rdma_hollow_rc) << "HOLLOW_RC_ESTABLISHED peer="
+            << s->remote_side() << " local_srqn=" << ep->_resource->hollow_srqn
+            << " remote_srqn=" << ep->_hollow_remote_srqn;
         // The handshake is over, so the QP stream may start parsing now.
         if (ep->StartCqEvents() < 0) {
             const int saved_errno = errno;
@@ -668,6 +777,10 @@ ParseResult RdmaEndpoint::ExecuteServerHandshake(butil::IOBuf* source, Socket* s
         // from `source`).
         std::unique_ptr<RdmaHandshake> hs = CreateServerHandshakeByMagic(ep, source, magic);
         if (hs == nullptr) {
+            if (FLAGS_rdma_hollow_rc) {
+                ep->_state.store(FAILED, butil::memory_order_relaxed);
+                return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
+            }
             return MakeParseError(PARSE_ERROR_TRY_OTHERS);
         }
         ep->_handshake_version = hs->ProtocolVersion();
@@ -701,6 +814,12 @@ ParseResult RdmaEndpoint::ExecuteServerHandshake(butil::IOBuf* source, Socket* s
                 }
             }
         }
+        if ((FLAGS_rdma_hollow_rc && !negotiated) ||
+            (negotiated && remote.hollow_rc != FLAGS_rdma_hollow_rc)) {
+            ep->_state.store(FAILED, butil::memory_order_relaxed);
+            s->SetFailed(EPROTO, "Hollow handshake/bring-up failed; TCP fallback disabled");
+            return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
+        }
         if (!negotiated) {
             rdma_transport->_rdma_state = RdmaTransport::RDMA_OFF;
         }
@@ -732,6 +851,11 @@ ParseResult RdmaEndpoint::ExecuteServerHandshake(butil::IOBuf* source, Socket* s
     CHECK_EQ(source->cutn(&flags_be, HELLO_ACK_LEN), HELLO_ACK_LEN);
     uint32_t flags = butil::NetToHost32(flags_be);
     bool client_ack_ok = (flags & HELLO_ACK_RDMA_OK) != 0;
+    if (!client_ack_ok && FLAGS_rdma_hollow_rc) {
+        ep->_state.store(FAILED, butil::memory_order_relaxed);
+        s->SetFailed(EPROTO, "Hollow peer declined RDMA; TCP fallback disabled");
+        return MakeParseError(PARSE_ERROR_ABSOLUTELY_WRONG);
+    }
     if (!client_ack_ok) {
         LOG_IF(INFO, FLAGS_rdma_trace_verbose)
             << "Server handshake ends (use tcp) on " << s->description();
@@ -971,7 +1095,7 @@ ssize_t RdmaEndpoint::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
         }
 
         ibv_send_wr* bad = nullptr;
-        int err = ibv_post_send(_resource->qp, &wr, &bad);
+        int err = PostSend(&wr, &bad);
         if (err != 0) {
             // We use other way to guarantee the Send Queue is not full.
             // So we just consider this error as an unrecoverable error.
@@ -1008,6 +1132,25 @@ int RdmaEndpoint::SendAck(int num) {
     return 0;
 }
 
+int RdmaEndpoint::PostSend(ibv_send_wr* wr, ibv_send_wr** bad) {
+    if (!_resource->hollow_srq) {
+        return ibv_post_send(_resource->qp, wr, bad);
+    }
+    wr->qp_type.xrc.remote_srqn = _hollow_remote_srqn;
+    wr->send_flags &= ~IBV_SEND_INLINE;
+    const int64_t deadline = butil::monotonic_time_us() +
+                            static_cast<int64_t>(FLAGS_rdma_hollow_send_timeout_ms) * 1000;
+    for (;;) {
+        int ret = ibv_post_send(_resource->qp, wr, bad);
+        if ((ret != ENOMEM && ret != EAGAIN) || *bad != wr || wr->next ||
+            _socket->Failed() || butil::monotonic_time_us() >= deadline) {
+            return ret;
+        }
+        // The one-WR post was not accepted: retain the same buffers and ACK.
+        bthread_usleep(50);
+    }
+}
+
 int RdmaEndpoint::SendImm(uint32_t imm) {
     if (imm == 0) {
         return 0;
@@ -1021,7 +1164,7 @@ int RdmaEndpoint::SendImm(uint32_t imm) {
     wr.wr_id = 0;
 
     ibv_send_wr* bad = nullptr;
-    int err = ibv_post_send(_resource->qp, &wr, &bad);
+    int err = PostSend(&wr, &bad);
     if (err != 0) {
         std::ostringstream oss;
         DebugInfo(oss, ", ");
@@ -1125,7 +1268,9 @@ int RdmaEndpoint::DoPostRecv(void* block, size_t block_size) {
     wr.sg_list = &sge;
 
     ibv_recv_wr* bad = nullptr;
-    int err = ibv_post_recv(_resource->qp, &wr, &bad);
+    int err = _resource->hollow_srq ?
+        ibv_post_srq_recv(_resource->hollow_srq, &wr, &bad) :
+        ibv_post_recv(_resource->qp, &wr, &bad);
     if (err != 0) {
         LOG(WARNING) << "Fail to ibv_post_recv: " << berror(err);
         return -1;
@@ -1230,6 +1375,26 @@ static ibv_qp* AllocateQp(ibv_cq* send_cq, ibv_cq* recv_cq, uint32_t sq_size,
     attr.cap.max_send_sge = GetRdmaMaxSge();
     attr.cap.max_recv_sge = 1;
     attr.qp_type = IBV_QPT_RC;
+    if (FLAGS_rdma_hollow_rc) {
+#if defined(IBV_HOLLOW_RC_ABI_VERSION) && IBV_HOLLOW_RC_ABI_VERSION == 2
+        ibv_qp_init_attr_ex ex{};
+        ex.send_cq = send_cq;
+        ex.recv_cq = recv_cq;
+        ex.cap = attr.cap;
+        ex.cap.max_recv_wr = 0;
+        ex.cap.max_recv_sge = 0;
+        ex.cap.max_inline_data = 0;
+        ex.comp_mask = IBV_QP_INIT_ATTR_PD;
+        ex.pd = GetRdmaPd();
+        ex.qp_type = IBV_QPT_RC;
+        ex.sender_side = 1;
+        *max_inline_data = 0;
+        return ibv_create_qp_ex(GetRdmaContext(), &ex);
+#else
+        errno = ENOTSUP;
+        return nullptr;
+#endif
+    }
     return CreateQpWithInlineData(GetRdmaPd(), &attr, GetRdmaVendorId(),
                                   max_inline_data);
 }
@@ -1289,6 +1454,13 @@ static RdmaResource* AllocateQpCq(uint16_t sq_size, uint16_t rq_size) {
         }
     }
 
+    if (FLAGS_rdma_hollow_rc) {
+        resource->hollow_srq = CreateHollowSrq(resource->polling_cq, rq_size);
+        if (!resource->hollow_srq ||
+            ibv_get_srq_num(resource->hollow_srq, &resource->hollow_srqn)) {
+            return nullptr;
+        }
+    }
     return resource.release();
 }
 
@@ -1402,6 +1574,10 @@ int RdmaEndpoint::StartCqEvents() {
 }
 
 int RdmaEndpoint::BringUpQp(const ParsedHello& remote, bool is_server) {
+    if (remote.hollow_rc != FLAGS_rdma_hollow_rc) {
+        errno = EPROTO;
+        return -1;
+    }
     // MTU negotiation (server side): compute min(local, client) and store it
     // so FillLocalRdmaHello can advertise the negotiated value in the server
     // hello reply. This is done before the g_skip_rdma_init early-return so
@@ -1416,7 +1592,7 @@ int RdmaEndpoint::BringUpQp(const ParsedHello& remote, bool is_server) {
         return 0;
     }
 
-    ibv_qp_attr attr;
+    ibv_qp_attr attr{};
 
     attr.qp_state = IBV_QPS_INIT;
     attr.pkey_index = 0;  // TODO: support more pkey use in future
@@ -1569,7 +1745,7 @@ void RdmaEndpoint::DeallocateResources() {
     bool move_to_rdma_resource_list = false;
     if (_sq_size <= FLAGS_rdma_prepared_qp_size &&
         _rq_size <= FLAGS_rdma_prepared_qp_size &&
-        FLAGS_rdma_prepared_qp_cnt > 0) {
+        FLAGS_rdma_prepared_qp_cnt > 0 && !_resource->hollow_srq) {
         ibv_qp_attr attr;
         attr.qp_state = IBV_QPS_RESET;
         if (IbvModifyQp(_resource->qp, &attr, IBV_QP_STATE) == 0) {
@@ -1593,6 +1769,11 @@ _reclaim:
             _resource->qp = nullptr;
         }
 
+        if (_resource->hollow_srq) {
+            int err = IbvDestroySrq(_resource->hollow_srq);
+            LOG_IF(WARNING, err != 0) << "Fail to destroy Hollow SRQ: " << berror(err);
+            _resource->hollow_srq = nullptr;
+        }
         DeallocateCq(_resource->polling_cq);
         DeallocateCq(_resource->send_cq);
         DeallocateCq(_resource->recv_cq);
@@ -1950,6 +2131,16 @@ void RdmaEndpoint::GlobalRelease() {
             PollingModeRelease(i);
         }
     }
+    delete g_hollow_anchor;
+    g_hollow_anchor = nullptr;
+    if (g_hollow_xrcd) {
+        ibv_close_xrcd(g_hollow_xrcd);
+        g_hollow_xrcd = nullptr;
+    }
+    if (g_hollow_xrcd_fd >= 0) {
+        close(g_hollow_xrcd_fd);
+        g_hollow_xrcd_fd = -1;
+    }
 }
 
 std::vector<RdmaEndpoint::PollerGroup> RdmaEndpoint::_poller_groups;
@@ -2031,15 +2222,18 @@ int RdmaEndpoint::PollingModeInitialize(bthread_tag_t tag,
 }
 
 void RdmaEndpoint::PollingModeRelease(bthread_tag_t tag) {
-    if (!FLAGS_rdma_use_polling) {
+    // Global initialization may fail before poller groups have been allocated.
+    if (!FLAGS_rdma_use_polling || static_cast<size_t>(tag) >= _poller_groups.size()) {
         return;
     }
     auto& group = _poller_groups[tag];
     auto& pollers = group.pollers;
     auto& running = group.running;
     running.store(false, std::memory_order_relaxed);
-    for (int i = 0; i < FLAGS_rdma_poller_num; ++i) {
-        bthread_join(pollers[i].tid, nullptr);
+    for (size_t i = 0; i < pollers.size(); ++i) {
+        if (pollers[i].tid) {
+            bthread_join(pollers[i].tid, nullptr);
+        }
     }
 }
 

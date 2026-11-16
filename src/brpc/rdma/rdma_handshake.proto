@@ -65,6 +65,12 @@ message RdmaHello {
     //   Client hello: the locally queried active MTU of the RDMA port.
     //   Server hello: the negotiated MTU = min(local_active_mtu, client_mtu).
     optional uint32 mtu = 8;
+
+    // Hollow peers require v3 and must agree on the transport before bring-up.
+    // SRQN routes SEND_WITH_IMM independently of its unchanged ACK immediate.
+    optional bool hollow_rc = 9 [default = false];
+    optional uint32 hollow_srqn = 10;
+    optional uint32 hollow_abi = 11;
 }
 
 // Mirrors struct ibv_ece { uint32 vendor_id; uint32 options; uint32 comp_mask; }.
