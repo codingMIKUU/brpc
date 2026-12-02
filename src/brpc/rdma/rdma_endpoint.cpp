@@ -64,6 +64,7 @@ bool g_fail_resource_alloc_for_test = false;
 
 DEFINE_int32(rdma_sq_size, 128, "SQ size for RDMA");
 DEFINE_int32(rdma_rq_size, 128, "RQ size for RDMA");
+DEFINE_bool(rdma_enable_inline, true, "Enable inline data for ordinary RC sends");
 DEFINE_bool(rdma_recv_zerocopy, true, "Enable zerocopy for receive side");
 DEFINE_int32(rdma_zerocopy_min_size, 512, "The minimal size for receive zerocopy");
 DEFINE_int32(rdma_cqe_poll_once, 32, "The maximum of cqe number polled once.");
@@ -111,7 +112,9 @@ static const uint8_t MAX_HOP_LIMIT = 16;
 static const uint8_t TIMEOUT = 14;
 static const uint8_t RETRY_CNT = 7;
 extern const uint16_t MIN_QP_SIZE = 16;
-static const uint16_t MAX_QP_SIZE = 4096;
+// Allow a larger shared Hollow SQ without increasing the receive queue cap.
+static const uint16_t MAX_SQ_SIZE = 16384;
+static const uint16_t MAX_RQ_SIZE = 4096;
 extern const uint16_t MIN_BLOCK_SIZE = 1024;
 
 static butil::Mutex* g_rdma_resource_mutex = nullptr;
@@ -244,14 +247,14 @@ RdmaEndpoint::RdmaEndpoint(Socket* s)
     if (_sq_size < MIN_QP_SIZE) {
         _sq_size = MIN_QP_SIZE;
     }
-    if (_sq_size > MAX_QP_SIZE) {
-        _sq_size = MAX_QP_SIZE;
+    if (_sq_size > MAX_SQ_SIZE) {
+        _sq_size = MAX_SQ_SIZE;
     }
     if (_rq_size < MIN_QP_SIZE) {
         _rq_size = MIN_QP_SIZE;
     }
-    if (_rq_size > MAX_QP_SIZE) {
-        _rq_size = MAX_QP_SIZE;
+    if (_rq_size > MAX_RQ_SIZE) {
+        _rq_size = MAX_RQ_SIZE;
     }
     _read_butex = bthread::butex_create_checked<butil::atomic<int> >();
     _input_processor.Init(s, InputMessengerProcessor::STREAM_RDMA_QP);
@@ -1134,6 +1137,10 @@ int RdmaEndpoint::SendAck(int num) {
 
 int RdmaEndpoint::PostSend(ibv_send_wr* wr, ibv_send_wr** bad) {
     if (!_resource->hollow_srq) {
+        // Keep QP sizing unchanged; only change how the payload is posted.
+        if (!FLAGS_rdma_enable_inline) {
+            wr->send_flags &= ~IBV_SEND_INLINE;
+        }
         return ibv_post_send(_resource->qp, wr, bad);
     }
     wr->qp_type.xrc.remote_srqn = _hollow_remote_srqn;

@@ -44,6 +44,7 @@ DEFINE_string(connection_type, "single", "Connection type of the channel");
 DEFINE_string(protocol, "baidu_std", "Protocol type.");
 DEFINE_string(servers, "0.0.0.0:8002+0.0.0.0:8002", "IP Address of servers");
 DEFINE_bool(use_rdma, true, "Use RDMA or not");
+DEFINE_int32(connect_timeout_ms, 2000, "Connection timeout in milliseconds (also bounded by rpc_timeout_ms)");
 DEFINE_int32(rpc_timeout_ms, 2000, "RPC call timeout");
 DEFINE_int32(test_seconds, 20, "Test running time");
 DEFINE_int32(test_iterations, 0, "Test iterations");
@@ -112,6 +113,7 @@ public:
         options.socket_mode = FLAGS_use_rdma? brpc::SOCKET_MODE_RDMA : brpc::SOCKET_MODE_TCP;
         options.protocol = FLAGS_protocol;
         options.connection_type = FLAGS_connection_type;
+        options.connect_timeout_ms = FLAGS_connect_timeout_ms;
         options.timeout_ms = FLAGS_rpc_timeout_ms;
         options.max_retry = 0;
         if (FLAGS_independent_connections) {
@@ -252,9 +254,20 @@ void Test(int thread_num, int attachment_size) {
     for (int k = 0; k < thread_num; ++k) {
         PerformanceTest* t = new PerformanceTest(attachment_size, FLAGS_echo_attachment);
         if (t->Init() < 0) {
+            LOG(ERROR) << "Initialization failed at test object " << (k + 1)
+                       << "/" << thread_num
+                       << "; connect_timeout_ms=" << FLAGS_connect_timeout_ms
+                       << ", rpc_timeout_ms=" << FLAGS_rpc_timeout_ms;
             exit(1);
         }
         tests.push_back(t);
+        if ((k + 1) % 1024 == 0 || k + 1 == thread_num) {
+            std::cout << "Initialized test objects: " << (k + 1)
+                      << "/" << thread_num
+                      << ", independent_connections="
+                      << (FLAGS_independent_connections ? "yes" : "no")
+                      << std::endl;
+        }
     }
     uint64_t start_time = butil::cpuwide_time_us();
     bthread_t tid[thread_num];

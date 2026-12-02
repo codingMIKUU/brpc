@@ -70,8 +70,13 @@ int RdmaTransport::Reset(int32_t expected_nref) {
 }
 
 std::shared_ptr<AppConnect> RdmaTransport::Connect() {
-    if (_default_connect == nullptr) {
-        return  std::make_shared<rdma::RdmaConnect>();
+    // Derived sockets inherit their parent's AppConnect. The built-in RDMA
+    // connector holds one pending callback/context, so pooled or short sockets
+    // must not share it while their handshakes run concurrently. Preserve
+    // explicitly supplied connectors of other types.
+    if (_default_connect == nullptr ||
+        dynamic_cast<rdma::RdmaConnect*>(_default_connect.get()) != nullptr) {
+        return std::make_shared<rdma::RdmaConnect>();
     }
     return _default_connect;
 }

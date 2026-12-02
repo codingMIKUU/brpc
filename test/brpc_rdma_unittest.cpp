@@ -71,6 +71,7 @@ DECLARE_int32(rdma_memory_pool_max_regions);
 DECLARE_int32(rdma_client_handshake_version);
 DECLARE_bool(rdma_ece);
 DECLARE_bool(rdma_hollow_rc);
+DECLARE_bool(rdma_enable_inline);
 namespace v3_wire { bool ValidRdmaHello(const RdmaHello&); }
 
 extern ibv_cq* (*IbvCreateCq)(ibv_context*, int, void*, ibv_comp_channel*, int);
@@ -350,6 +351,100 @@ protected:
 private:
     int _saved_handshake_version = 2;
 };
+
+TEST_F(RdmaTest, derived_sockets_isolate_rdma_handshake_callbacks) {
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_RDMA;
+    SocketId id;
+    ASSERT_EQ(0, Socket::Create(options, &id));
+    SocketUniquePtr parent;
+    SocketUniquePtr children[2];
+    auto cleanup = butil::MakeScopeGuard([&] {
+        for (auto& child : children) {
+            if (child) {
+                child->SetFailed();
+            }
+        }
+        Socket::SetFailed(id);
+    });
+    ASSERT_EQ(0, Socket::Address(id, &parent));
+    auto* parent_connect =
+        dynamic_cast<rdma::RdmaConnect*>(parent->_app_connect.get());
+    ASSERT_NE(nullptr, parent_connect);
+
+    for (bool pooled : {false, true}) {
+        SCOPED_TRACE(pooled);
+        for (auto& child : children) {
+            ASSERT_EQ(0, pooled ? parent->GetPooledSocket(&child)
+                                : parent->GetShortSocket(&child));
+        }
+        auto* first =
+            dynamic_cast<rdma::RdmaConnect*>(children[0]->_app_connect.get());
+        auto* second =
+            dynamic_cast<rdma::RdmaConnect*>(children[1]->_app_connect.get());
+        ASSERT_NE(nullptr, first);
+        ASSERT_NE(nullptr, second);
+        EXPECT_NE(parent_connect, first);
+        EXPECT_NE(first, second);
+
+        // Model two pending handshakes: completing one must not invoke the
+        // other's callback or consume the other's write-request context.
+        int completions[2] = {0, 0};
+        first->_done = [](int, void* data) { ++*static_cast<int*>(data); };
+        first->_data = &completions[0];
+        second->_done = [](int, void* data) { ++*static_cast<int*>(data); };
+        second->_data = &completions[1];
+        {
+            rdma::RdmaConnect::RunGuard done(first);
+        }
+        EXPECT_EQ(1, completions[0]);
+        EXPECT_EQ(0, completions[1]);
+        {
+            rdma::RdmaConnect::RunGuard done(second);
+        }
+        EXPECT_EQ(1, completions[0]);
+        EXPECT_EQ(1, completions[1]);
+        EXPECT_EQ(nullptr, parent_connect->_done);
+        for (auto& child : children) {
+            child->SetFailed();
+            child.reset();
+        }
+    }
+}
+
+TEST_F(RdmaTest, derived_sockets_preserve_custom_app_connect) {
+    class CustomConnect : public AppConnect {
+    public:
+        void StartConnect(const Socket*, void (*done)(int, void*),
+                          void* data) override {
+            done(0, data);
+        }
+        void StopConnect(Socket*) override {}
+    };
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_RDMA;
+    options.app_connect = std::make_shared<CustomConnect>();
+    SocketId id;
+    ASSERT_EQ(0, Socket::Create(options, &id));
+    SocketUniquePtr parent;
+    SocketUniquePtr child;
+    auto cleanup = butil::MakeScopeGuard([&] {
+        if (child) {
+            child->SetFailed();
+        }
+        Socket::SetFailed(id);
+    });
+    ASSERT_EQ(0, Socket::Address(id, &parent));
+    EXPECT_EQ(options.app_connect, parent->_app_connect);
+    for (bool pooled : {false, true}) {
+        SCOPED_TRACE(pooled);
+        ASSERT_EQ(0, pooled ? parent->GetPooledSocket(&child)
+                            : parent->GetShortSocket(&child));
+        EXPECT_EQ(options.app_connect, child->_app_connect);
+        child->SetFailed();
+        child.reset();
+    }
+}
 
 TEST_F(RdmaTest, stale_cq_callback_does_not_poll_new_generation) {
     SocketOptions main_options;
@@ -3613,6 +3708,8 @@ TEST_F(RdmaTest, hollow_post_preserves_ack_and_disables_inline) {
 }
 
 TEST_F(RdmaTest, ordinary_post_keeps_inline_and_route_unchanged) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_enable_inline = true;
     ibv_context context{};
     context.ops.post_send = CaptureHollowSend;
     ibv_qp qp{};
@@ -3630,6 +3727,44 @@ TEST_F(RdmaTest, ordinary_post_keeps_inline_and_route_unchanged) {
     EXPECT_EQ(0u, captured_hollow_srqn);
     EXPECT_EQ(butil::HostToNet32(11), captured_hollow_imm);
     EXPECT_EQ(static_cast<unsigned>(IBV_SEND_INLINE), captured_hollow_flags);
+    ep._resource = nullptr;
+    resource.qp = nullptr;
+}
+
+TEST_F(RdmaTest, ordinary_post_disables_inline_and_preserves_metadata) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_enable_inline = false;
+    ibv_context context{};
+    context.ops.post_send = CaptureHollowSend;
+    ibv_qp qp{};
+    qp.context = &context;
+    rdma::RdmaResource resource;
+    resource.qp = &qp;
+    rdma::RdmaEndpoint ep(nullptr);
+    ep._resource = &resource;
+    char payload[64]{};
+    ibv_sge sge{};
+    sge.addr = reinterpret_cast<uintptr_t>(payload);
+    sge.length = sizeof(payload);
+    ibv_send_wr wr{};
+    wr.opcode = IBV_WR_SEND_WITH_IMM;
+    wr.imm_data = butil::HostToNet32(11);
+    wr.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED | IBV_SEND_SOLICITED;
+    wr.wr_id = 17;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    ibv_send_wr* bad = nullptr;
+    EXPECT_EQ(0, ep.PostSend(&wr, &bad));
+    EXPECT_EQ(0u, captured_hollow_srqn);
+    EXPECT_EQ(butil::HostToNet32(11), captured_hollow_imm);
+    EXPECT_EQ(static_cast<unsigned>(IBV_SEND_SIGNALED | IBV_SEND_SOLICITED),
+              captured_hollow_flags);
+    EXPECT_EQ(17u, wr.wr_id);
+    EXPECT_EQ(IBV_WR_SEND_WITH_IMM, wr.opcode);
+    EXPECT_EQ(&sge, wr.sg_list);
+    EXPECT_EQ(1, wr.num_sge);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(payload), sge.addr);
+    EXPECT_EQ(sizeof(payload), sge.length);
     ep._resource = nullptr;
     resource.qp = nullptr;
 }

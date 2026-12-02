@@ -65,18 +65,26 @@ of the benchmark worker affinity.
 Server:
 
 ```bash
-RDMA_DEVICE=mlx5_N bash run_hollow.sh server hollow --port=8002
+RDMA_DEVICE=mlx5_1 bash run_hollow.sh server hollow --port=8002
 ```
 
 Client (substitute the server address):
 
 ```bash
-RDMA_DEVICE=mlx5_N SERVER=SERVER_IP:8002 bash run_hollow.sh client hollow \
+RDMA_DEVICE=mlx5_1 SERVER=192.168.1.5:8002 bash run_hollow.sh client hollow \
   --thread_num=4 --independent_connections=true --queue_depth=4 \
   --attachment_size=262144 --echo_attachment=true --test_seconds=30
 ```
 
 Restart both sides with `rc` instead of `hollow` for the ordinary RC control.
+The wrapper passes `--rdma_enable_inline=false` on both server and client,
+so ordinary RC and Hollow both send non-inline payloads by default. This
+only changes the send flag; QP creation and queue sizes remain unchanged.
+For an RC inline A/B test, append `--rdma_enable_inline=true` on both ends.
+Hollow always disables inline, even when this flag is true. Direct binary
+invocations retain the library default (true); pass false explicitly when
+not using the wrapper. Rebuild and restart both endpoints after this update.
+
 For correctness tests add `--verify_payload=true`: it compares every echoed
 attachment, costs CPU, and should be disabled for throughput measurements.
 The client exits nonzero on RPC errors or payload mismatch and drains outstanding
@@ -84,6 +92,21 @@ callbacks before deleting a test's channel. `independent_connections=true`
 assigns a distinct connection group per test object; otherwise normal brpc
 connection reuse remains in effect. The number of bthreads is not the number of
 OS workers (`BTHREAD_CONCURRENCY`, default 8).
+
+Connection initialization uses `--connect_timeout_ms=2000` by default. The
+benchmark sets this explicitly because the Channel default (200 ms) can expire
+inside a slow local `socket()` call before TCP connect is attempted. The initial
+RPC is also bounded by `--rpc_timeout_ms` (default 2000), so increase both values
+when a longer initialization deadline is required. Initialization progress is
+printed every 1024 test objects and on completion; these counts do not certify
+RDMA transport, so check that ordinary RC has not logged a TCP fallback.
+
+For large ordinary-RC connection counts, also budget OS resources on both hosts:
+`vm.max_map_count` limits virtual-memory mappings, independently of available RAM
+and the RDMA buffer-pool size. QP/CQ mappings can exhaust the usual 65530 limit
+near 16K connections. A single destination also needs enough client ephemeral
+ports, and both launch shells need sufficient `ulimit -n`. The wrapper does not
+change system-wide limits automatically.
 
 Other wrapper variables:
 

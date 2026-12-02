@@ -28,6 +28,7 @@ if [[ -n "${CPU_LIST:-}" ]]; then bind=(numactl --physcpubind="$CPU_LIST" --memb
 args=(--use_rdma=true --rdma_hollow_rc="$hollow" --rdma_use_polling=true
       --rdma_device="$RDMA_DEVICE" --rdma_gid_index="${GID_INDEX:-3}"
       --rdma_prepared_qp_cnt=0 --rdma_max_sge=2 --rdma_client_handshake_version=3
+      --rdma_enable_inline=false
       --rdma_memory_pool_initial_size_mb=64 --rdma_memory_pool_increase_size_mb=64
       --bthread_concurrency="${BTHREAD_CONCURRENCY:-8}" --rdma_poller_num=1)
 if [[ -n "${HOLLOW_XRCD_PATH:-}" ]]; then args+=(--rdma_hollow_xrcd_path="$HOLLOW_XRCD_PATH"); fi
