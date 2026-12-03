@@ -5,6 +5,15 @@ role=${1:-}; mode=${2:-}
   echo 'Usage: RDMA_DEVICE=mlx5_N [SERVER=ip:port] run_hollow.sh server|client rc|hollow [flags...]' >&2; exit 2;
 }
 shift 2
+nofile_limit=${NOFILE_LIMIT:-524288}
+if [[ ! "$nofile_limit" =~ ^[0-9]+$ ]] || (( nofile_limit <= 262144 )); then
+  echo "NOFILE_LIMIT must be an integer greater than 262144 (got: $nofile_limit)." >&2
+  exit 2
+fi
+if ! ulimit -Sn "$nofile_limit"; then
+  echo "Cannot set open-file limit to $nofile_limit (soft=$(ulimit -Sn), hard=$(ulimit -Hn)). Raise the hard limit before running this wrapper." >&2
+  exit 1
+fi
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 workspace=${WORKSPACE:-$(cd -- "$script_dir/../../.." && pwd)}
 bin_dir=${BRPC_PERF_BIN:-$workspace/brpc-build-hollow/performance}
