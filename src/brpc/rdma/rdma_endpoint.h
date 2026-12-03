@@ -20,7 +20,9 @@
 
 #if BRPC_WITH_RDMA
 #include <cstring>
+#include <array>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <functional>
@@ -30,6 +32,7 @@
 #include "butil/macros.h"
 #include "butil/containers/mpsc_queue.h"
 #include "butil/containers/optional.h"
+#include "brpc/rdma/rdma_handshake.h"
 #include "brpc/socket.h"
 #include "brpc/rdma/rdma_handshake_server.h"
 
@@ -42,6 +45,8 @@ DECLARE_bool(rdma_use_polling);
 DECLARE_bool(rdma_hollow_rc);
 DECLARE_int32(rdma_poller_num);
 DECLARE_bool(rdma_disable_bthread);
+DECLARE_int32(rdma_write_threshold);
+DECLARE_int32(rdma_send_batch_size);
 
 class RdmaHandshakeClientV2;
 class RdmaHandshakeServerV2;
@@ -216,6 +221,8 @@ private:
     //     -1:  failed, errno set
     int SendImm(uint32_t imm);
     int PostSend(ibv_send_wr* wr, ibv_send_wr** bad);
+    int PrepareRdmaWriteSlots();
+    void ReleaseRdmaWriteSlots();
 
     // Try to send pure ACK to the remote side
     // Arguments:
@@ -329,6 +336,20 @@ private:
     // rdma resource
     RdmaResource* _resource;
     uint32_t _hollow_remote_srqn = 0;
+    bool _write_slots_prepared = false;
+    bool _write_mode_enabled = false;
+    uint32_t _remote_write_slot = 0;
+    std::vector<ParsedHello::WriteSlot> _remote_write_slots;
+    void* _write_ring_buffer = nullptr;
+    size_t _write_ring_size = 0;
+    uint32_t _write_ring_lkey = 0;
+    uint32_t _write_ring_rkey = 0;
+    // `_sbuf` slots are the host-side WR ring: FREE -> PENDING -> IN_FLIGHT
+    // and are returned to FREE by a signaled send CQE.
+    enum WqeSlotState : uint8_t { WQE_FREE, WQE_PENDING, WQE_IN_FLIGHT };
+    std::vector<uint8_t> _sq_slot_state;
+    std::mutex _sq_slot_state_mutex;
+    std::mutex _post_send_mutex;
 
     // The number of events requiring ack.
     unsigned int _send_cq_events;

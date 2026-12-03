@@ -21,6 +21,7 @@
 #if BRPC_WITH_RDMA
 
 #include <memory>
+#include <vector>
 #include <infiniband/verbs.h>
 #include "butil/macros.h"
 #include "butil/containers/optional.h"
@@ -41,6 +42,10 @@ class RdmaEndpoint;
 // RdmaEndpoint::ProcessHandshakeAt{Client,Server} stays free of any
 // wire-format details.
 struct ParsedHello {
+    struct WriteSlot {
+        uint64_t address;
+        uint32_t rkey;
+    };
     uint32_t block_size;
     uint16_t sq_size;
     uint16_t rq_size;
@@ -63,6 +68,8 @@ struct ParsedHello {
     //   - on the client side: the server's negotiated MTU
     //     (= min(local_active_mtu, client_mtu)).
     butil::optional<uint32_t> path_mtu;
+
+    std::vector<WriteSlot> write_slots;
 };
 
 // Result of reading/parsing a peer's hello (see ReceiveAndParseRemoteHello).

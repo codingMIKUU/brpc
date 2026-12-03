@@ -108,6 +108,53 @@ near 16K connections. A single destination also needs enough client ephemeral
 ports, and both launch shells need sufficient `ulimit -n`. The wrapper does not
 change system-wide limits automatically.
 
+## Socket Scheduler Benchmark
+
+The opt-in `--socket_scheduler=true` mode creates a worker-owned set of logical
+Socket queues and user-space round-robin schedulers. Each logical Socket is a
+`(worker, simulated node, QP lane)` FIFO. A unique brpc Channel connection group
+backs each `(simulated node, QP lane)`, giving
+`simulated_node_num * qp_per_node` brpc RDMA QP endpoints. In ordinary RC mode,
+each endpoint owns an RNIC RC QP; in Hollow mode, the provider/kernel may
+multiplex these user QPs onto Hollow kernel QPs. Multiple simulated nodes can
+target the same server address;
+the request carries its node/QP ID and the service echoes it for route checking.
+The default direct-Channel benchmark is unchanged when the option is off.
+
+Example with one server simulating eight remote nodes and four schedulers:
+
+```bash
+RDMA_DEVICE=mlx5_1 SERVER=192.168.1.5:8002 bash run_hollow.sh client rc \
+  --socket_scheduler=true --simulated_node_num=8 --qp_per_node=1 \
+  --user_scheduler_num=4 --socket_worker_num=16 \
+  --thread_num=256 --queue_depth=8 --attachment_size=8192 \
+  --echo_attachment=true --test_seconds=60
+```
+
+Each QP endpoint has one scheduler owner, so `user_scheduler_num` cannot exceed
+`simulated_node_num * qp_per_node`. Socket sets are created lazily for the actual
+producer pthreads observed at enqueue time. `socket_worker_num=0` permits dynamic
+growth; a positive value is a hard maximum. Producer bthreads can migrate, so a
+migrated bthread uses the set belonging to the pthread currently executing it.
+`thread_num` controls producer bthreads and does not determine the owner count.
+`engine_request_depth` defaults to 32 and bounds the in-flight RPC requests per
+QP endpoint; queued Socket work waits for a slot, and the RPC completion returns
+it. In the RDMA transport, each endpoint also maintains a send-slot ring with
+`free`, `pending` and `in-flight` states. `--rdma_send_batch_size` controls how
+many WQEs are chained into one `ibv_post_send()` call (default 16); the chain
+tail is signaled and its CQE reclaims all preceding slots in that batch.
+The scheduler mode prints queue-wait and enqueue-to-response latency alongside
+the existing RPC measurements. It schedules whole RPC requests through brpc
+Channels. To enable SEND for small writes and WRITE_WITH_IMM for larger writes,
+set the same positive `--rdma_write_threshold` on both client and server. The
+threshold is checked against each Socket `WriteRequest` wire-buffer size,
+including RPC framing, rather than the sum of queued requests or attachment size.
+The v3 handshake exchanges each endpoint's RQ-slot address/rkey ring; each write
+fragment is capped at 65535 bytes and carries its fragment length and ACK count
+in the immediate field. The receive CQ copies completed write fragments into
+the existing RPC byte stream, reposts the consumed RQ slot, and returns credits.
+The default threshold is 0, which leaves the established SEND path selected.
+
 Other wrapper variables:
 
 * `GID_INDEX` (default 3), `NUMA_NODE` (default the HCA's NUMA node), `CPU_LIST`.

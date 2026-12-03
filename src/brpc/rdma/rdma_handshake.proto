@@ -71,6 +71,16 @@ message RdmaHello {
     optional bool hollow_rc = 9 [default = false];
     optional uint32 hollow_srqn = 10;
     optional uint32 hollow_abi = 11;
+
+    // Optional remote-write receive ring. Each slot corresponds to one RQ
+    // entry, in posting order. The peer may use WRITE_WITH_IMM only when it
+    // received exactly rq_size entries and advertised the same feature.
+    repeated RdmaWriteSlot write_slots = 12;
+}
+
+message RdmaWriteSlot {
+    required uint64 address = 1;
+    required uint32 rkey = 2;
 }
 
 // Mirrors struct ibv_ece { uint32 vendor_id; uint32 options; uint32 comp_mask; }.

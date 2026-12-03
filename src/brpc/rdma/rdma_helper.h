@@ -47,6 +47,11 @@ void ReleasePollingModeWithTag(bthread_tag_t tag);
 // and take the lkey as the data meta
 uint32_t RegisterMemoryForRdma(void* buf, size_t len);
 
+// Register a bounded buffer as a remote-write target and return its keys.
+// The registration is tracked by buf and released with DeregisterMemoryForRdma.
+int RegisterRemoteWriteMemoryForRdma(void* buf, size_t len,
+                                     uint32_t* lkey, uint32_t* rkey);
+
 // Deregister the given memory
 void DeregisterMemoryForRdma(void* buf);
 

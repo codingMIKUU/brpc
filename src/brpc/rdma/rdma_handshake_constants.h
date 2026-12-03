@@ -43,7 +43,7 @@ constexpr size_t HELLO_V2_MSG_LEN_MAX = 4096;
 // v3 hello framing: a 4B big-endian protobuf size prefix, capped to avoid
 // waiting forever for bytes that never come.
 constexpr size_t HELLO_V3_PB_SIZE_LEN = 4;
-constexpr size_t HELLO_V3_MAX_PB_SIZE = 8192;
+constexpr size_t HELLO_V3_MAX_PB_SIZE = 1024 * 1024;
 
 // Handshake ACK (shared by all versions): a single 4B big-endian flags word;
 // bit 0 (HELLO_ACK_RDMA_OK) means the sender wants to use RDMA.

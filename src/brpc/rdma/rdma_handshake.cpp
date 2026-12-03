@@ -43,6 +43,7 @@ DEFINE_int32(rdma_client_handshake_version, 2,
              "2 = legacy 'RDMA' magic (default, compatible with all servers); "
              "3 = new 'RDM3' protobuf-based handshake "
              "(MUST only be enabled after target servers support v3).");
+DECLARE_int32(rdma_write_threshold);
 DECLARE_bool(rdma_trace_verbose);
 
 extern const uint16_t MIN_QP_SIZE;
@@ -282,6 +283,17 @@ bool ValidRdmaHello(const RdmaHello& msg) {
     if (msg.rq_size() < MIN_QP_SIZE) {
         return false;
     }
+    if (msg.write_slots_size() != 0 &&
+        static_cast<uint32_t>(msg.write_slots_size()) != msg.rq_size()) {
+        return false;
+    }
+    for (int i = 0; i < msg.write_slots_size(); ++i) {
+        if (!msg.write_slots(i).IsInitialized() ||
+            msg.write_slots(i).address() == 0 ||
+            msg.write_slots(i).rkey() == 0) {
+            return false;
+        }
+    }
     // qp_num == 0 only happens in UT (no real QP allocated).
     if (msg.qp_num() == 0 && !g_skip_rdma_init && !msg.hollow_rc()) {
         return false;
@@ -321,6 +333,17 @@ void FillLocalRdmaHello(const RdmaEndpoint* ep, RdmaHello* msg) {
     } else {
         // Only happens in UT
         msg->set_qp_num(0);
+    }
+
+    if (FLAGS_rdma_write_threshold > 0 && ep->_write_slots_prepared) {
+        for (size_t i = 0; i < ep->_rbuf_data.size(); ++i) {
+            const uint64_t address = reinterpret_cast<uint64_t>(
+                static_cast<char*>(ep->_write_ring_buffer) +
+                i * g_rdma_recv_block_size);
+            RdmaWriteSlot* slot = msg->add_write_slots();
+            slot->set_address(address);
+            slot->set_rkey(ep->_write_ring_rkey);
+        }
     }
 
     // Advertise ECE only when enabled. Role-dependent payload:
@@ -402,6 +425,14 @@ void TranslateHello(const RdmaHello& msg, ParsedHello* out) {
     out->lid = static_cast<uint16_t>(msg.lid());
     fast_memcpy(out->gid.raw, msg.gid().data(), sizeof(out->gid.raw));
     out->qp_num = msg.qp_num();
+    out->write_slots.clear();
+    out->write_slots.reserve(msg.write_slots_size());
+    for (int i = 0; i < msg.write_slots_size(); ++i) {
+        ParsedHello::WriteSlot slot;
+        slot.address = msg.write_slots(i).address();
+        slot.rkey = msg.write_slots(i).rkey();
+        out->write_slots.push_back(slot);
+    }
     out->hollow_rc = msg.hollow_rc();
     out->hollow_srqn = msg.hollow_srqn();
     if (FLAGS_rdma_ece && msg.has_ece()) {
@@ -528,7 +559,7 @@ int RdmaHandshakeServerV3::SendLocalHello() {
 }
 
 std::unique_ptr<RdmaHandshake> CreateClientHandshake(RdmaEndpoint* ep) {
-    if (FLAGS_rdma_hollow_rc) {
+    if (FLAGS_rdma_hollow_rc || FLAGS_rdma_write_threshold > 0) {
         return std::unique_ptr<RdmaHandshake>(new RdmaHandshakeClientV3(ep));
     }
     switch (FLAGS_rdma_client_handshake_version) {

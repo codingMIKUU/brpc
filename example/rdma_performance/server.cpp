@@ -53,6 +53,12 @@ public:
         } else {
             response->set_cpu_usage("");
         }
+        if (request->has_simulated_node_id()) {
+            response->set_simulated_node_id(request->simulated_node_id());
+        }
+        if (request->has_simulated_qp_id()) {
+            response->set_simulated_qp_id(request->simulated_qp_id());
+        }
         if (request->echo_attachment()) {
             brpc::Controller* cntl =
                 static_cast<brpc::Controller*>(cntl_base);

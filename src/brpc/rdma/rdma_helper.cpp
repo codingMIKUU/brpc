@@ -21,6 +21,7 @@
 #include <dlfcn.h>                                // dlopen
 #include <pthread.h>
 #include <stdlib.h>
+#include <mutex>
 #include <vector>
 #include <gflags/gflags.h>
 #include "butil/containers/flat_map.h"            // butil::FlatMap
@@ -106,6 +107,7 @@ static ibv_context* g_context = nullptr;
 static SocketId g_async_socket;
 static ibv_pd* g_pd = nullptr;
 static std::vector<ibv_mr*>* g_mrs = nullptr; // mr registered by brpc
+static std::mutex g_mrs_mutex;
 
 static butil::FlatMap<void*, ibv_mr*>* g_user_mrs;  // mr registered by user
 static butil::Mutex* g_user_mrs_lock = nullptr;
@@ -151,6 +153,7 @@ static void GlobalRelease() {
     g_user_mrs_lock = nullptr;
 
     if (g_mrs) {
+        std::lock_guard<std::mutex> lock(g_mrs_mutex);
         for (size_t i = 0; i < g_mrs->size(); ++i) {
             IbvDeregMr((*g_mrs)[i]);
         }
@@ -182,7 +185,8 @@ void* UserExtendBlockPool(void* region_base, size_t region_size,
 uint32_t RdmaRegisterMemory(void* buf, size_t size) {
     // Register the memory as callback in block_pool
     // The thread-safety should be guaranteed by the caller
-    ibv_mr* mr = IbvRegMr(g_pd, buf, size, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING);
+    ibv_mr* mr = IbvRegMr(g_pd, buf, size,
+                          IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING);
     if (!mr) {
         PLOG(WARNING) << "Do not support IBV_ACCESS_RELAXED_ORDERING for RDMA!!!";
         mr = IbvRegMr(g_pd, buf, size, IBV_ACCESS_LOCAL_WRITE);
@@ -191,7 +195,10 @@ uint32_t RdmaRegisterMemory(void* buf, size_t size) {
             return 0;
         }
     }
-    g_mrs->push_back(mr);
+    {
+        std::lock_guard<std::mutex> lock(g_mrs_mutex);
+        g_mrs->push_back(mr);
+    }
     return mr->lkey;
 }
 
@@ -637,6 +644,32 @@ uint32_t RegisterMemoryForRdma(void* buf, size_t len) {
     if(IbvDeregMr(mr)) {
         PLOG(ERROR) << "Failed to deregister memory";
     }
+    return 0;
+}
+
+int RegisterRemoteWriteMemoryForRdma(void* buf, size_t len,
+                                     uint32_t* lkey, uint32_t* rkey) {
+    if (buf == nullptr || len == 0 || lkey == nullptr || rkey == nullptr) {
+        errno = EINVAL;
+        return -1;
+    }
+    ibv_mr* mr = IbvRegMr(g_pd, buf, len,
+                          IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+    if (mr == nullptr) {
+        PLOG(ERROR) << "Fail to register bounded remote-write memory";
+        return -1;
+    }
+    {
+        BAIDU_SCOPED_LOCK(*g_user_mrs_lock);
+        if (!g_user_mrs->insert(buf, mr)) {
+            IbvDeregMr(mr);
+            errno = EEXIST;
+            LOG(WARNING) << "Remote-write memory is already registered";
+            return -1;
+        }
+    }
+    *lkey = mr->lkey;
+    *rkey = mr->rkey;
     return 0;
 }
 
