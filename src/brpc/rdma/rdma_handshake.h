@@ -54,6 +54,7 @@ struct ParsedHello {
     uint32_t qp_num;
     bool hollow_rc = false;
     uint32_t hollow_srqn = 0;
+    bool scheduler_transport = false;
     // ECE (Enhanced Connection Establishment), v3 handshake only.
     // nullopt means the peer did not advertise any ECE (either it disabled
     // ECE, its lib does not support ECE, or it is a v2 peer). When engaged:

@@ -69,6 +69,7 @@ namespace rdma {
 DECLARE_bool(rdma_trace_verbose);
 DECLARE_int32(rdma_memory_pool_max_regions);
 DECLARE_int32(rdma_client_handshake_version);
+DECLARE_int32(rdma_write_threshold);
 DECLARE_bool(rdma_ece);
 DECLARE_bool(rdma_hollow_rc);
 DECLARE_bool(rdma_enable_inline);
@@ -3801,6 +3802,23 @@ TEST_F(RdmaTest, ordinary_v3_rejects_hollow_route_metadata) {
     hello.clear_hollow_srqn();
     hello.set_hollow_abi(2);
     EXPECT_FALSE(rdma::v3_wire::ValidRdmaHello(hello));
+}
+
+TEST_F(RdmaTest, scheduler_transport_is_opt_in_and_uses_v3) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_hollow_rc = false;
+    rdma::FLAGS_rdma_client_handshake_version = 2;
+    rdma::FLAGS_rdma_write_threshold = 65536;
+
+    rdma::RdmaEndpoint legacy(nullptr);
+    EXPECT_EQ(2, rdma::CreateClientHandshake(&legacy)->ProtocolVersion());
+
+    rdma::RdmaEndpoint scheduler(nullptr, true);
+    EXPECT_EQ(3, rdma::CreateClientHandshake(&scheduler)->ProtocolVersion());
+
+    rdma::RdmaHello hello = MakeValidV3Hello();
+    hello.set_scheduler_transport(true);
+    EXPECT_TRUE(rdma::v3_wire::ValidRdmaHello(hello));
 }
 
 TEST_F(RdmaTest, hollow_forces_v3_and_rejects_plain_rc_peer) {

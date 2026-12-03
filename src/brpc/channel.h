@@ -118,6 +118,11 @@ struct ChannelOptions {
     // Default: SOCKET_MODE_TCP
     SocketMode socket_mode;
 
+    // Opt this RDMA connection into the scheduler-specific batched send path.
+    // This is intended for channels owned by the RDMA performance benchmark's
+    // user-space scheduler. Ordinary channels keep the legacy send path.
+    bool rdma_scheduler_mode{false};
+
     // Turn on authentication for this channel if `auth' is not nullptr.
     // Note `auth' will not be deleted by channel and must remain valid when
     // the channel is being used.

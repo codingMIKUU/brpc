@@ -76,6 +76,10 @@ message RdmaHello {
     // entry, in posting order. The peer may use WRITE_WITH_IMM only when it
     // received exactly rq_size entries and advertised the same feature.
     repeated RdmaWriteSlot write_slots = 12;
+
+    // Enables scheduler-specific batched RDMA sends on this connection.
+    // The server echoes it only when the client requested the mode.
+    optional bool scheduler_transport = 13 [default = false];
 }
 
 message RdmaWriteSlot {

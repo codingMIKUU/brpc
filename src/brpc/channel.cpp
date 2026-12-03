@@ -86,6 +86,7 @@ static ChannelSignature ComputeChannelSignature(const ChannelOptions& opt) {
         !opt.has_ssl_options() &&
         opt.client_host.empty() &&
         opt.device_name.empty() &&
+        !opt.rdma_scheduler_mode &&
         opt.connection_group.empty() &&
         opt.hc_option.health_check_path.empty()) {
         // Returning zeroized result by default is more intuitive for users.
@@ -110,6 +111,9 @@ static ChannelSignature ComputeChannelSignature(const ChannelOptions& opt) {
         if (!opt.device_name.empty()) {
             buf.append("|devn=");
             buf.append(opt.device_name);
+        }
+        if (opt.rdma_scheduler_mode) {
+            buf.append("|rdma_scheduler_mode");
         }
         if (opt.auth) {
             buf.append("|auth=");
@@ -413,6 +417,7 @@ int Channel::InitSingle(const butil::EndPoint& server_addr_and_port,
     opt.socket_mode = _options.socket_mode;
     opt.hc_option = _options.hc_option;
     opt.device_name = _options.device_name;
+    opt.rdma_scheduler_mode = _options.rdma_scheduler_mode;
     if (SocketMapInsert(SocketMapKey(server_addr_and_port, sig),
                         &_server_id, opt) != 0) {
         LOG(ERROR) << "Fail to insert into SocketMap";
@@ -461,6 +466,7 @@ int Channel::Init(const char* ns_url,
     ns_opt.socket_option.hc_option =  _options.hc_option;
     ns_opt.socket_option.local_side = client_endpoint;
     ns_opt.socket_option.device_name = _options.device_name;
+    ns_opt.socket_option.rdma_scheduler_mode = _options.rdma_scheduler_mode;
     if (CreateSocketSSLContext(_options,
                                &ns_opt.socket_option.initial_ssl_ctx) != 0) {
         return -1;

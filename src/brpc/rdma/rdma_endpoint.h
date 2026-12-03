@@ -116,7 +116,7 @@ friend void v3_wire::FillLocalRdmaHello(const RdmaEndpoint*, RdmaHello*);
 friend int v3_wire::ReadAndParseV3Hello(RdmaEndpoint*, RdmaHello*);
 friend int v3_wire::WriteV3Hello(RdmaEndpoint*, const RdmaHello&);
 public:
-    explicit RdmaEndpoint(Socket* s);
+    explicit RdmaEndpoint(Socket* s, bool scheduler_mode = false);
     ~RdmaEndpoint() override;
 
     // Global initialization
@@ -131,6 +131,7 @@ public:
     // Cut data from the given IOBuf list and use RDMA to send
     // Return bytes cut if success, -1 if failed and errno set
     ssize_t CutFromIOBufList(butil::IOBuf** data, size_t ndata);
+    bool scheduler_mode_requested() const { return _scheduler_requested; }
 
     // Whether the endpoint can send more data
     bool IsWritable() const;
@@ -221,6 +222,8 @@ private:
     //     -1:  failed, errno set
     int SendImm(uint32_t imm);
     int PostSend(ibv_send_wr* wr, ibv_send_wr** bad);
+    ssize_t CutFromIOBufListLegacy(butil::IOBuf** data, size_t ndata);
+    ssize_t CutFromIOBufListBatched(butil::IOBuf** data, size_t ndata);
     int PrepareRdmaWriteSlots();
     void ReleaseRdmaWriteSlots();
 
@@ -274,7 +277,7 @@ private:
     // the SQ/RQ window capacities. Called by both
     // ProcessHandshakeAtClient and ProcessHandshakeAtServer after the
     // peer's hello has been validated.
-    void ApplyRemoteHello(const ParsedHello& remote);
+    void ApplyRemoteHello(const ParsedHello& remote, bool is_server);
 
     // Bringup the QP from RESET state to RTS state.
     // Arguments:
@@ -336,6 +339,8 @@ private:
     // rdma resource
     RdmaResource* _resource;
     uint32_t _hollow_remote_srqn = 0;
+    bool _scheduler_requested{false};
+    bool _scheduler_mode{false};
     bool _write_slots_prepared = false;
     bool _write_mode_enabled = false;
     uint32_t _remote_write_slot = 0;

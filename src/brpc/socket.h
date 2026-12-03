@@ -280,6 +280,8 @@ struct SocketOptions {
     // Unix-domain addresses are preserved, including their paths.
     butil::EndPoint local_side;
     std::string device_name;
+    // Opt this RDMA socket into the scheduler-specific transport path.
+    bool rdma_scheduler_mode{false};
     // If `connect_on_create' is true and `fd' is less than 0,
     // a client connection will be established to remote_side()
     // regarding deadline `connect_abstime' when Socket is being created.
@@ -939,6 +941,7 @@ private:
 
     // The device name of the client's network adapter.
     std::string _device_name;
+    bool _rdma_scheduler_mode{false};
 
     // Called when edge-triggered events happened on `_fd'. Read comments
     // of EventDispatcher::AddConsumer (event_dispatcher.h)

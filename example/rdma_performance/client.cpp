@@ -127,6 +127,7 @@ public:
             options.socket_mode = FLAGS_use_rdma ? brpc::SOCKET_MODE_RDMA :
                                                    brpc::SOCKET_MODE_TCP;
             options.protocol = FLAGS_protocol;
+            options.rdma_scheduler_mode = true;
             // One Channel with one connection group owns each simulated QP.
             options.connection_type = "single";
             options.connection_group = "rdma-perf-node-" +

@@ -33,7 +33,7 @@ extern SocketVarsCollector *g_vars;
 void RdmaTransport::Init(Socket *socket, const SocketOptions &options) {
     CHECK(_rdma_ep == nullptr);
     if (options.socket_mode == SOCKET_MODE_RDMA) {
-        _rdma_ep = new rdma::RdmaEndpoint(socket);
+        _rdma_ep = new rdma::RdmaEndpoint(socket, options.rdma_scheduler_mode);
         _rdma_state = RDMA_UNKNOWN;
     } else {
         _rdma_state = RDMA_OFF;

@@ -317,6 +317,9 @@ bool ValidRdmaHello(const RdmaHello& msg) {
 }
 
 void FillLocalRdmaHello(const RdmaEndpoint* ep, RdmaHello* msg) {
+    if (ep->_scheduler_mode) {
+        msg->set_scheduler_transport(true);
+    }
     if (FLAGS_rdma_hollow_rc && ep->_resource) {
         msg->set_hollow_rc(true);
         msg->set_hollow_srqn(ep->_resource->hollow_srqn);
@@ -335,7 +338,8 @@ void FillLocalRdmaHello(const RdmaEndpoint* ep, RdmaHello* msg) {
         msg->set_qp_num(0);
     }
 
-    if (FLAGS_rdma_write_threshold > 0 && ep->_write_slots_prepared) {
+    if (ep->_scheduler_mode && FLAGS_rdma_write_threshold > 0 &&
+        ep->_write_slots_prepared) {
         for (size_t i = 0; i < ep->_rbuf_data.size(); ++i) {
             const uint64_t address = reinterpret_cast<uint64_t>(
                 static_cast<char*>(ep->_write_ring_buffer) +
@@ -394,6 +398,10 @@ int ReadAndParseV3Hello(RdmaEndpoint* ep, RdmaHello* out) {
         errno = EPROTO;
         return -1;
     }
+    if (pb_size > HELLO_V3_LEGACY_MAX_PB_SIZE && !out->scheduler_transport()) {
+        errno = EPROTO;
+        return -1;
+    }
     return 0;
 }
 
@@ -425,6 +433,7 @@ void TranslateHello(const RdmaHello& msg, ParsedHello* out) {
     out->lid = static_cast<uint16_t>(msg.lid());
     fast_memcpy(out->gid.raw, msg.gid().data(), sizeof(out->gid.raw));
     out->qp_num = msg.qp_num();
+    out->scheduler_transport = msg.scheduler_transport();
     out->write_slots.clear();
     out->write_slots.reserve(msg.write_slots_size());
     for (int i = 0; i < msg.write_slots_size(); ++i) {
@@ -533,6 +542,11 @@ RemoteHelloResult RdmaHandshakeServerV3::ReceiveAndParseRemoteHello(ParsedHello*
         errno = EPROTO;
         return RemoteHelloResult::ERROR;
     }
+    if (pb_size > HELLO_V3_LEGACY_MAX_PB_SIZE &&
+        !remote_msg.scheduler_transport()) {
+        errno = EPROTO;
+        return RemoteHelloResult::ERROR;
+    }
     if (!v3_wire::ValidRdmaHello(remote_msg)) {
         return RemoteHelloResult::FALLBACK;
     }
@@ -559,7 +573,7 @@ int RdmaHandshakeServerV3::SendLocalHello() {
 }
 
 std::unique_ptr<RdmaHandshake> CreateClientHandshake(RdmaEndpoint* ep) {
-    if (FLAGS_rdma_hollow_rc || FLAGS_rdma_write_threshold > 0) {
+    if (FLAGS_rdma_hollow_rc || ep->scheduler_mode_requested()) {
         return std::unique_ptr<RdmaHandshake>(new RdmaHandshakeClientV3(ep));
     }
     switch (FLAGS_rdma_client_handshake_version) {

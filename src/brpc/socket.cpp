@@ -741,6 +741,7 @@ int Socket::OnCreated(const SocketOptions& options) {
     _local_side = options.local_side;
     _bind_local_side = options.local_side;
     _device_name = options.device_name;
+    _rdma_scheduler_mode = options.rdma_scheduler_mode;
     _on_edge_triggered_events = options.on_edge_triggered_events;
     _need_on_edge_trigger = options.need_on_edge_trigger;
     _user = options.user;
@@ -2819,6 +2820,7 @@ SocketOptions Socket::GetSubSocketOptions() const {
     opt.remote_side = remote_side();
     opt.local_side = _bind_local_side;
     opt.device_name = _device_name;
+    opt.rdma_scheduler_mode = _rdma_scheduler_mode;
     opt.user = user();
     opt.on_edge_triggered_events = _on_edge_triggered_events;
     opt.need_on_edge_trigger = _need_on_edge_trigger;

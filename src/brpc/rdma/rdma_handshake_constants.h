@@ -41,8 +41,10 @@ constexpr size_t HELLO_V2_MSG_LEN_MIN = 40;
 constexpr size_t HELLO_V2_MSG_LEN_MAX = 4096;
 
 // v3 hello framing: a 4B big-endian protobuf size prefix, capped to avoid
-// waiting forever for bytes that never come.
+// waiting forever for bytes that never come. Non-scheduler peers retain the
+// original bound; scheduler peers may include an RQ-sized write-slot table.
 constexpr size_t HELLO_V3_PB_SIZE_LEN = 4;
+constexpr size_t HELLO_V3_LEGACY_MAX_PB_SIZE = 8192;
 constexpr size_t HELLO_V3_MAX_PB_SIZE = 1024 * 1024;
 
 // Handshake ACK (shared by all versions): a single 4B big-endian flags word;

@@ -21,7 +21,6 @@
 #include <dlfcn.h>                                // dlopen
 #include <pthread.h>
 #include <stdlib.h>
-#include <mutex>
 #include <vector>
 #include <gflags/gflags.h>
 #include "butil/containers/flat_map.h"            // butil::FlatMap
@@ -107,7 +106,6 @@ static ibv_context* g_context = nullptr;
 static SocketId g_async_socket;
 static ibv_pd* g_pd = nullptr;
 static std::vector<ibv_mr*>* g_mrs = nullptr; // mr registered by brpc
-static std::mutex g_mrs_mutex;
 
 static butil::FlatMap<void*, ibv_mr*>* g_user_mrs;  // mr registered by user
 static butil::Mutex* g_user_mrs_lock = nullptr;
@@ -153,7 +151,6 @@ static void GlobalRelease() {
     g_user_mrs_lock = nullptr;
 
     if (g_mrs) {
-        std::lock_guard<std::mutex> lock(g_mrs_mutex);
         for (size_t i = 0; i < g_mrs->size(); ++i) {
             IbvDeregMr((*g_mrs)[i]);
         }
@@ -185,8 +182,7 @@ void* UserExtendBlockPool(void* region_base, size_t region_size,
 uint32_t RdmaRegisterMemory(void* buf, size_t size) {
     // Register the memory as callback in block_pool
     // The thread-safety should be guaranteed by the caller
-    ibv_mr* mr = IbvRegMr(g_pd, buf, size,
-                          IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING);
+    ibv_mr* mr = IbvRegMr(g_pd, buf, size, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING);
     if (!mr) {
         PLOG(WARNING) << "Do not support IBV_ACCESS_RELAXED_ORDERING for RDMA!!!";
         mr = IbvRegMr(g_pd, buf, size, IBV_ACCESS_LOCAL_WRITE);
@@ -195,10 +191,7 @@ uint32_t RdmaRegisterMemory(void* buf, size_t size) {
             return 0;
         }
     }
-    {
-        std::lock_guard<std::mutex> lock(g_mrs_mutex);
-        g_mrs->push_back(mr);
-    }
+    g_mrs->push_back(mr);
     return mr->lkey;
 }
 
