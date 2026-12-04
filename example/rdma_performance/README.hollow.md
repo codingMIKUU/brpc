@@ -141,14 +141,16 @@ migrated bthread uses the set belonging to the pthread currently executing it.
 Set `--scheduler_cpu_set=auto` on both client and server to reserve one physical
 core per user scheduler. The chosen CPUs are taken from the process's current
 NUMA/CPU affinity, each scheduler thread is pinned to one reserved CPU, and those
-cores plus their SMT siblings are removed from the bthread worker CPU set. Existing
-process threads and the startup thread are restricted to the remaining worker
-CPUs, so they cannot compete with the scheduler threads. An explicit CPU list can
+cores plus their SMT siblings are removed from the bthread worker CPU set. The startup thread and
+existing helper threads are also moved to the remaining CPUs. New bthread workers
+(including unspecified tags in `cpu_set`) always receive a non-scheduler CPU set. An explicit CPU list can
 replace `auto`; it must name at least one distinct physical core per scheduler and
 must be inside the process's allowed CPU set. With `run_hollow.sh`, `CPU_LIST`
 must include both worker CPUs and the requested scheduler CPUs. This isolates
-schedulers from threads in this benchmark process; it does not reserve CPUs from
-unrelated system processes.
+schedulers from this benchmark's application/bthread/poller workers; it does not
+reserve CPUs from unrelated processes or interrupts. Optional native helper threads
+created later by a scheduler (for example lazy tracing collectors) need separate
+affinity handling. `BTHREAD_CONCURRENCY` and poller counts are not changed.
 On the server, RPC responses carrying simulated node/QP IDs are queued by
 connection and endpoint, then selected by a response scheduler before brpc writes
 them to the RDMA Socket. The connection key includes the peer IP/port so separate
@@ -187,3 +189,12 @@ Both successful RPCs and `HOLLOW_RC_ESTABLISHED` logs must be present. A printed
 `RDMA: yes` option alone is not proof of the selected transport. If the kernel
 reports shared-SQ corruption, stop the workload and reload the modules after
 repairing the producer; restarting clients cannot repair already published WQEs.
+
+To run the affinity checks without RDMA hardware (at least two allowed physical
+cores are required):
+
+```bash
+cmake -S . -B /path/to/performance-build -DBRPC_PERF_BUILD_TESTS=ON
+cmake --build /path/to/performance-build --target scheduler_cpu_affinity_test
+(cd /path/to/performance-build && ctest --output-on-failure)
+```

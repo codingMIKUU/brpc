@@ -44,6 +44,9 @@ inline bool ParseCpuNumber(const std::string& text, unsigned* value) {
     if (text.empty()) {
         return false;
     }
+    if (text.find_first_not_of("0123456789") != std::string::npos) {
+        return false;
+    }
     char* end = nullptr;
     errno = 0;
     const unsigned long parsed = std::strtoul(text.c_str(), &end, 10);
@@ -184,7 +187,9 @@ inline bool FilterBthreadCpuSet(const std::vector<unsigned>& worker_cpus) {
         return true;
     }
 
-    std::vector<std::set<unsigned> > per_tag(tag_count);
+    // Cover unspecified tags as well: a worker may be created by a pinned
+    // scheduler, and must not inherit that scheduler-only affinity.
+    std::vector<std::set<unsigned> > per_tag(tag_count, worker_set);
     size_t begin = 0;
     while (begin < old_value.size()) {
         const size_t end = old_value.find(';', begin);
@@ -394,10 +399,11 @@ inline bool ConfigureSchedulerCpuSet(const std::string& request,
     if (!FilterBthreadCpuSet(worker_cpus)) {
         return false;
     }
-    if (!BindExistingThreadsToCpuSet(worker_cpus)) {
+    // Restrict the creator first so subsequent helper threads inherit this mask.
+    if (!BindCurrentThreadToCpuSet(worker_cpus)) {
         return false;
     }
-    if (!BindCurrentThreadToCpuSet(worker_cpus)) {
+    if (!BindExistingThreadsToCpuSet(worker_cpus)) {
         return false;
     }
 
@@ -422,6 +428,8 @@ inline bool BindCurrentThreadToSchedulerCpu(
                    << scheduler_cpus[scheduler_id] << ": " << strerror(rc);
         return false;
     }
+    const std::string name = "rpc_sched:" + std::to_string(scheduler_id);
+    pthread_setname_np(pthread_self(), name.substr(0, 15).c_str());
     LOG(INFO) << "Pinned scheduler=" << scheduler_id
               << " to cpu=" << scheduler_cpus[scheduler_id];
     return true;

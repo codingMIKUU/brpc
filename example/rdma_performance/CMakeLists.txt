@@ -40,3 +40,12 @@ brpc_example_configure_target(server)
 
 target_link_libraries(client PRIVATE ${BRPC_LIB} ${DYNAMIC_LIB})
 target_link_libraries(server PRIVATE ${BRPC_LIB} ${DYNAMIC_LIB})
+
+option(BRPC_PERF_BUILD_TESTS "Build scheduler CPU affinity tests" OFF)
+if(BRPC_PERF_BUILD_TESTS)
+    enable_testing()
+    add_executable(scheduler_cpu_affinity_test scheduler_cpu_affinity_test.cpp)
+    brpc_example_configure_target(scheduler_cpu_affinity_test)
+    target_link_libraries(scheduler_cpu_affinity_test PRIVATE ${BRPC_LIB} ${DYNAMIC_LIB})
+    add_test(NAME scheduler_cpu_affinity COMMAND scheduler_cpu_affinity_test)
+endif()
