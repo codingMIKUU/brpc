@@ -381,6 +381,28 @@ public:
     explicit Socket(Forbidden);
     ~Socket();
 
+    // Opt-in microbatch for a dedicated native scheduler pthread. Connected,
+    // ordinary writes to an idle Socket are held until Flush()/scope exit, so
+    // subsequent writes to that Socket can be submitted together. Existing
+    // writers retain ownership; backpressured remainders use normal KeepWrite.
+    // Do not issue synchronous RPCs or wait for replies inside this scope.
+    // Disabled in bthreads because a scope must not migrate across pthreads.
+    class WriteBatch {
+    public:
+        WriteBatch();
+        ~WriteBatch();
+        void Flush();
+
+    private:
+        friend class Socket;
+        DISALLOW_COPY_AND_ASSIGN(WriteBatch);
+        static const size_t MAX_SOCKETS = 64;
+        WriteBatch* _previous;
+        bool _enabled;
+        size_t _size;
+        WriteRequest* _requests[MAX_SOCKETS];
+    };
+
     // Write `msg' into this Socket and clear it. The `msg' should be an
     // intact request or response. To prevent messages from interleaving
     // with other messages, the internal file descriptor is written by one

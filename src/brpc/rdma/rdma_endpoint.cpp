@@ -1021,7 +1021,7 @@ ssize_t RdmaEndpoint::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
     if (!_scheduler_mode) {
         return CutFromIOBufListLegacy(from, ndata);
     }
-    return CutFromIOBufListBatched(from, ndata);
+    return CutFromIOBufListBatched(from, ndata, GetRdmaMaxSge());
 }
 
 ssize_t RdmaEndpoint::CutFromIOBufListLegacy(butil::IOBuf** from, size_t ndata) {
@@ -1131,29 +1131,32 @@ ssize_t RdmaEndpoint::CutFromIOBufListLegacy(butil::IOBuf** from, size_t ndata) 
     return static_cast<ssize_t>(total_len);
 }
 
-ssize_t RdmaEndpoint::CutFromIOBufListBatched(butil::IOBuf** from, size_t ndata) {
-    if (BAIDU_UNLIKELY(g_skip_rdma_init)) {
-        // Just for UT
-        errno = EAGAIN;
-        return -1;
+bool RdmaEndpoint::PrepareSendScratch(size_t ndata, size_t batch_limit,
+                                      int max_sge) {
+    if (ndata == 0 || batch_limit == 0 || batch_limit > 256 || max_sge <= 0 ||
+        static_cast<size_t>(max_sge) > SIZE_MAX / batch_limit) {
+        errno = EINVAL;
+        return false;
     }
+    const size_t sge_count = batch_limit * static_cast<size_t>(max_sge);
+    // Never shrink: steady traffic does not allocate WR/SGE scratch per post.
+    if (_send_wr_scratch.size() < batch_limit) {
+        _send_wr_scratch.resize(batch_limit);
+    }
+    if (_send_sge_scratch.size() < sge_count) {
+        _send_sge_scratch.resize(sge_count);
+    }
+    if (_send_write_request.size() < ndata) {
+        _send_write_request.resize(ndata);
+    }
+    return true;
+}
 
+ssize_t RdmaEndpoint::CutFromIOBufListBatched(butil::IOBuf** from, size_t ndata,
+                                            int max_sge) {
     CHECK(from != nullptr);
     CHECK(ndata > 0);
 
-    struct PendingWr {
-        ibv_send_wr wr{};
-        std::vector<ibv_sge> sges;
-        uint16_t slot{0};
-        size_t payload_size{0};
-    };
-
-    std::vector<uint8_t> write_request(ndata, 0);
-    for (size_t i = 0; i < ndata; ++i) {
-        write_request[i] = _write_mode_enabled &&
-            from[i]->size() >= static_cast<size_t>(FLAGS_rdma_write_threshold);
-    }
-    const int max_sge = GetRdmaMaxSge();
     if (max_sge <= 0) {
         errno = EINVAL;
         return -1;
@@ -1171,6 +1174,13 @@ ssize_t RdmaEndpoint::CutFromIOBufListBatched(butil::IOBuf** from, size_t ndata)
         _sq_window_size.load(butil::memory_order_acquire);
     const size_t batch_limit = static_cast<size_t>(std::max(
         1, std::min(FLAGS_rdma_send_batch_size, 256)));
+    if (!PrepareSendScratch(ndata, batch_limit, max_sge)) {
+        return -1;
+    }
+    for (size_t i = 0; i < ndata; ++i) {
+        _send_write_request[i] = _write_mode_enabled &&
+            from[i]->size() >= static_cast<size_t>(FLAGS_rdma_write_threshold);
+    }
     size_t sq_head = _sq_current;
 
     while (current < ndata) {
@@ -1188,33 +1198,51 @@ ssize_t RdmaEndpoint::CutFromIOBufListBatched(butil::IOBuf** from, size_t ndata)
             return -1;
         }
 
-        const size_t count_limit = std::min<size_t>(
+        size_t count_limit = std::min<size_t>(
             batch_limit, std::min(remote_rq_window_size, sq_window_size));
-        std::vector<PendingWr> batch;
-        batch.reserve(count_limit);
+        // A lone small request is the common non-batched fast path. Do not
+        // reserve/release all 16 candidate slots when only one WR can be built.
+        const size_t first_payload_limit = _send_write_request[current] ?
+            std::min<size_t>(_remote_recv_block_size, 65535) :
+            _remote_recv_block_size;
+        if (current + 1 == ndata && from[current]->size() <= first_payload_limit &&
+            from[current]->backing_block_num() <= static_cast<size_t>(max_sge)) {
+            count_limit = 1;
+        }
+        size_t batch_size = 0;
         int build_error = 0;
         size_t next_sq_head = sq_head;
 
-        while (batch.size() < count_limit && current < ndata) {
+        // Reserve the whole available range once. Unused entries are released
+        // below after building the chain, while completed old WRs may be reclaimed
+        // by the CQ poller independently.
+        {
+            std::lock_guard<std::mutex> state_lock(_sq_slot_state_mutex);
+            size_t slot = sq_head;
+            for (size_t i = 0; i < count_limit; ++i) {
+                CHECK_EQ(_sq_slot_state[slot], WQE_FREE);
+                _sq_slot_state[slot] = WQE_PENDING;
+                if (++slot == _sq_size - RESERVED_WR_NUM) {
+                    slot = 0;
+                }
+            }
+        }
+
+        while (batch_size < count_limit && current < ndata) {
             while (current < ndata && from[current]->empty()) {
                 ++current;
             }
             if (current == ndata) {
                 break;
             }
-            const bool use_write = write_request[current] != 0;
+            const bool use_write = _send_write_request[current] != 0;
             const size_t max_payload = use_write ?
                 std::min<size_t>(_remote_recv_block_size, 65535) :
                 _remote_recv_block_size;
-            PendingWr entry;
+            SendWrScratch& entry = _send_wr_scratch[batch_size];
+            entry = SendWrScratch{};
             entry.slot = static_cast<uint16_t>(next_sq_head);
-            {
-                std::lock_guard<std::mutex> state_lock(_sq_slot_state_mutex);
-                CHECK_EQ(_sq_slot_state[entry.slot], WQE_FREE);
-                _sq_slot_state[entry.slot] = WQE_PENDING;
-            }
-            entry.sges.resize(max_sge);
-            entry.wr.sg_list = entry.sges.data();
+            entry.wr.sg_list = _send_sge_scratch.data() + batch_size * max_sge;
             entry.wr.opcode = use_write ? IBV_WR_RDMA_WRITE_WITH_IMM :
                                           IBV_WR_SEND_WITH_IMM;
 
@@ -1224,26 +1252,24 @@ ssize_t RdmaEndpoint::CutFromIOBufListBatched(butil::IOBuf** from, size_t ndata)
             while (current < ndata &&
                    sge_index < static_cast<size_t>(max_sge) &&
                    entry.payload_size < max_payload) {
+                if (_send_write_request[current] != static_cast<uint8_t>(use_write)) {
+                    break;
+                }
                 if (from[current]->empty()) {
                     ++current;
                     if (current == ndata) {
-                        break;
-                    }
-                    if (write_request[current] != static_cast<uint8_t>(use_write)) {
                         break;
                     }
                     continue;
                 }
                 RdmaIOBuf* data = static_cast<RdmaIOBuf*>(from[current]);
                 const ssize_t len = data->cut_into_sglist_and_iobuf(
-                    entry.sges.data(), &sge_index, to,
+                    entry.wr.sg_list, &sge_index, to,
                     static_cast<size_t>(max_sge),
                     max_payload - entry.payload_size, &in_pool);
                 if (len < 0) {
                     build_error = errno;
                     to->clear();
-                    std::lock_guard<std::mutex> state_lock(_sq_slot_state_mutex);
-                    _sq_slot_state[entry.slot] = WQE_FREE;
                     break;
                 }
                 CHECK_GT(len, 0);
@@ -1258,10 +1284,6 @@ ssize_t RdmaEndpoint::CutFromIOBufListBatched(butil::IOBuf** from, size_t ndata)
             }
             if (entry.payload_size == 0) {
                 to->clear();
-                {
-                    std::lock_guard<std::mutex> state_lock(_sq_slot_state_mutex);
-                    _sq_slot_state[entry.slot] = WQE_FREE;
-                }
                 if (current >= ndata) {
                     break;
                 }
@@ -1281,8 +1303,8 @@ ssize_t RdmaEndpoint::CutFromIOBufListBatched(butil::IOBuf** from, size_t ndata)
             }
             entry.wr.imm_data = butil::HostToNet32(imm);
 
-            const uint32_t remote_available = remote_rq_window_size - batch.size();
-            const uint32_t sq_available = sq_window_size - batch.size();
+            const uint32_t remote_available = remote_rq_window_size - batch_size;
+            const uint32_t sq_available = sq_window_size - batch_size;
             const bool solicited = remote_available == 1 || sq_available == 1 ||
                 (current >= ndata) ||
                 _unsolicited > _local_window_capacity / 4 ||
@@ -1299,14 +1321,40 @@ ssize_t RdmaEndpoint::CutFromIOBufListBatched(butil::IOBuf** from, size_t ndata)
                 _accumulated_ack += static_cast<uint16_t>(imm & 0xffffU);
             }
 
-            batch.push_back(std::move(entry));
+            ++batch_size;
             ++next_sq_head;
             if (next_sq_head == _sq_size - RESERVED_WR_NUM) {
                 next_sq_head = 0;
             }
         }
 
-        if (batch.empty()) {
+        if (batch_size != 0) {
+            for (size_t i = 0; i < batch_size; ++i) {
+                _send_wr_scratch[i].wr.next = i + 1 < batch_size ?
+                    &_send_wr_scratch[i + 1].wr : nullptr;
+            }
+            SendWrScratch& tail = _send_wr_scratch[batch_size - 1];
+            // One signaled tail completion reclaims this whole WR chain.
+            tail.wr.send_flags |= IBV_SEND_SIGNALED | IBV_SEND_SOLICITED;
+            tail.wr.wr_id = static_cast<uint64_t>(_sq_unsignaled + batch_size);
+            _sq_unsignaled = 0;
+        }
+
+        // Publish slots before posting; a very fast CQ poller may observe the
+        // tail completion before ibv_post_send returns. Release unused reserved
+        // entries in the same critical section, including on a build error.
+        {
+            std::lock_guard<std::mutex> state_lock(_sq_slot_state_mutex);
+            size_t slot = sq_head;
+            for (size_t i = 0; i < count_limit; ++i) {
+                CHECK_EQ(_sq_slot_state[slot], WQE_PENDING);
+                _sq_slot_state[slot] = i < batch_size ? WQE_IN_FLIGHT : WQE_FREE;
+                if (++slot == _sq_size - RESERVED_WR_NUM) {
+                    slot = 0;
+                }
+            }
+        }
+        if (batch_size == 0) {
             if (build_error != 0) {
                 errno = build_error;
                 return -1;
@@ -1314,32 +1362,13 @@ ssize_t RdmaEndpoint::CutFromIOBufListBatched(butil::IOBuf** from, size_t ndata)
             break;
         }
 
-        for (size_t i = 0; i < batch.size(); ++i) {
-            batch[i].wr.sg_list = batch[i].sges.data();
-            batch[i].wr.next = i + 1 < batch.size() ?
-                &batch[i + 1].wr : nullptr;
-        }
-        PendingWr& tail = batch.back();
-        // One signaled tail completion reclaims this whole WR chain.
-        tail.wr.send_flags |= IBV_SEND_SIGNALED | IBV_SEND_SOLICITED;
-        tail.wr.wr_id = static_cast<uint64_t>(_sq_unsignaled + batch.size());
-        _sq_unsignaled = 0;
-
-        // Publish slots before posting; a very fast CQ poller may observe the
-        // tail completion before ibv_post_send returns to this thread.
-        for (size_t i = 0; i < batch.size(); ++i) {
-            std::lock_guard<std::mutex> state_lock(_sq_slot_state_mutex);
-            CHECK_EQ(_sq_slot_state[batch[i].slot], WQE_PENDING);
-            _sq_slot_state[batch[i].slot] = WQE_IN_FLIGHT;
-        }
-
         ibv_send_wr* bad = nullptr;
-        const int err = PostSend(&batch.front().wr, &bad);
+        const int err = PostSend(&_send_wr_scratch[0].wr, &bad);
         if (err != 0) {
             std::ostringstream oss;
             DebugInfo(oss, ", ");
             LOG(WARNING) << "Fail to ibv_post_send chain: " << berror(err)
-                         << " batch=" << batch.size() << " " << oss.str();
+                         << " batch=" << batch_size << " " << oss.str();
             errno = err;
             return -1;
         }
@@ -1347,11 +1376,11 @@ ssize_t RdmaEndpoint::CutFromIOBufListBatched(butil::IOBuf** from, size_t ndata)
         _sq_current = static_cast<uint16_t>(next_sq_head);
         sq_head = next_sq_head;
         remote_rq_window_size =
-            _remote_rq_window_size.fetch_sub(batch.size(),
-                butil::memory_order_acq_rel) - batch.size();
+            _remote_rq_window_size.fetch_sub(batch_size,
+                butil::memory_order_acq_rel) - batch_size;
         sq_window_size =
-            _sq_window_size.fetch_sub(batch.size(),
-                butil::memory_order_acq_rel) - batch.size();
+            _sq_window_size.fetch_sub(batch_size,
+                butil::memory_order_acq_rel) - batch_size;
 
         if (build_error != 0) {
             errno = build_error;
@@ -1509,6 +1538,14 @@ int RdmaEndpoint::SendImm(uint32_t imm) {
 ssize_t RdmaEndpoint::HandleCompletion(ibv_wc& wc) {
     bool zerocopy = FLAGS_rdma_recv_zerocopy;
     switch (wc.opcode) {
+    case IBV_WC_RDMA_WRITE:
+        // A signaled WRITE_WITH_IMM reports RDMA_WRITE at the sender. Its
+        // wr_id carries the same batch-tail count as a signaled SEND.
+        if (!_scheduler_mode) {
+            errno = EPROTO;
+            return -1;
+        }
+        __attribute__((fallthrough));
     case IBV_WC_SEND: {  // send completion
         if (0 == wc.wr_id) {
             _sq_imm_window_size += 1;
@@ -1518,18 +1555,25 @@ ssize_t RdmaEndpoint::HandleCompletion(ibv_wc& wc) {
         }
         // Update SQ window.
         uint16_t wnd_to_update = wc.wr_id;
-        for (uint16_t i = 0; i < wnd_to_update; ++i) {
-            if (_scheduler_mode) {
-                std::lock_guard<std::mutex> state_lock(_sq_slot_state_mutex);
+        if (_scheduler_mode) {
+            // Reclaim a signaled batch under one state lock, rather than taking
+            // it once for each WR. The release on _sq_window_size below publishes
+            // all freed payload slots to the next data writer.
+            std::lock_guard<std::mutex> state_lock(_sq_slot_state_mutex);
+            for (uint16_t i = 0; i < wnd_to_update; ++i) {
                 CHECK_EQ(_sq_slot_state[_sq_sent], WQE_IN_FLIGHT);
                 _sbuf[_sq_sent].clear();
                 _sq_slot_state[_sq_sent] = WQE_FREE;
-            } else {
-                _sbuf[_sq_sent].clear();
+                if (++_sq_sent == _sq_size - RESERVED_WR_NUM) {
+                    _sq_sent = 0;
+                }
             }
-            ++_sq_sent;
-            if (_sq_sent == _sq_size - RESERVED_WR_NUM) {
-                _sq_sent = 0;
+        } else {
+            for (uint16_t i = 0; i < wnd_to_update; ++i) {
+                _sbuf[_sq_sent].clear();
+                if (++_sq_sent == _sq_size - RESERVED_WR_NUM) {
+                    _sq_sent = 0;
+                }
             }
         }
         butil::subtle::MemoryBarrier();

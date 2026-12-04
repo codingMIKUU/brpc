@@ -19,6 +19,12 @@
 
 // Date: Sun Jul 13 15:04:18 CST 2014
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <poll.h>
+#include <sstream>
+#include <vector>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -334,6 +340,360 @@ TEST_F(SocketTest, single_threaded_write) {
     }
     ASSERT_EQ((brpc::Socket*)nullptr, global_sock);
     close(fds[0]);
+}
+
+// Isolated stream socketpairs exercise WriteBatch without an RDMA device.
+// All peer reads and drain waits are bounded so a batching regression reports
+// a failure rather than leaving this test process stuck in a blocking read.
+class SocketWriteBatchTest : public SocketTest {
+protected:
+    void SetUp() override {
+        int fds[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        _peer.reset(fds[0]);
+        butil::fd_guard writer(fds[1]);
+        brpc::SocketOptions options;
+        options.fd = writer;
+        ASSERT_EQ(0, brpc::Socket::Create(options, &_id));
+        writer.release();
+        ASSERT_EQ(0, brpc::Socket::Address(_id, &_socket));
+        _socket->_ssl_state = brpc::SSL_OFF;
+    }
+
+    void TearDown() override {
+        if (_socket) {
+            _socket->SetFailed();
+            _socket.reset();
+        }
+        _peer.reset(-1);
+    }
+
+    int WriteText(const std::string& text,
+                  const brpc::Socket::WriteOptions* options = nullptr) {
+        butil::IOBuf buffer;
+        buffer.append(text);
+        return _socket->Write(&buffer, options);
+    }
+
+    void ExpectNoPeerBytes() {
+        char byte;
+        const ssize_t n = recv(_peer, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        EXPECT_EQ(-1, n);
+        if (n < 0) {
+            EXPECT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK) << berror();
+        }
+    }
+
+    bool ReadExactly(size_t size, std::string* text, int timeout_ms = 3000) {
+        text->clear();
+        const int64_t deadline = butil::monotonic_time_ms() + timeout_ms;
+        while (text->size() < size) {
+            const int64_t remaining = deadline - butil::monotonic_time_ms();
+            if (remaining <= 0) {
+                return false;
+            }
+            pollfd ready = { _peer, POLLIN, 0 };
+            const int result = poll(&ready, 1, static_cast<int>(remaining));
+            if (result < 0 && errno == EINTR) {
+                continue;
+            }
+            if (result <= 0 || (ready.revents & POLLNVAL)) {
+                return false;
+            }
+            char buffer[16384];
+            const ssize_t n = recv(_peer, buffer,
+                std::min(sizeof(buffer), size - text->size()), MSG_DONTWAIT);
+            if (n > 0) {
+                text->append(buffer, n);
+            } else if (n == 0) {
+                return false;
+            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool WaitForDrain(int timeout_ms = 3000) {
+        const int64_t deadline = butil::monotonic_time_ms() + timeout_ms;
+        while (_socket->_write_head.load(butil::memory_order_acquire) != nullptr &&
+               butil::monotonic_time_ms() < deadline) {
+            usleep(1000);
+        }
+        return _socket->_write_head.load(butil::memory_order_acquire) == nullptr &&
+               _socket->_unwritten_bytes.load(butil::memory_order_relaxed) == 0;
+    }
+
+    int RefCount() const {
+        return brpc::NRefOfVRef(
+            _socket->_versioned_ref.load(butil::memory_order_relaxed));
+    }
+
+    brpc::SocketId _id{brpc::INVALID_SOCKET_ID};
+    brpc::SocketUniquePtr _socket;
+    butil::fd_guard _peer;
+};
+
+TEST_F(SocketWriteBatchTest, defer_multiple_writes_until_flush) {
+    const int refs = RefCount();
+    brpc::Socket::WriteBatch batch;
+    ASSERT_EQ(0, WriteText("first|"));
+    ASSERT_EQ(0, WriteText("second|"));
+    ASSERT_EQ(0, WriteText("third"));
+    ExpectNoPeerBytes();
+    EXPECT_NE(nullptr, _socket->_write_head.load(butil::memory_order_acquire));
+    EXPECT_EQ(refs + 1, RefCount());
+    batch.Flush();
+    std::string actual;
+    ASSERT_TRUE(ReadExactly(18, &actual));
+    EXPECT_EQ("first|second|third", actual);
+    ASSERT_TRUE(WaitForDrain());
+    EXPECT_EQ(refs, RefCount());
+    // Reusing a flushed scope must collect new writes normally.
+    ASSERT_EQ(0, WriteText("again"));
+    ExpectNoPeerBytes();
+    batch.Flush();
+    ASSERT_TRUE(ReadExactly(5, &actual));
+    EXPECT_EQ("again", actual);
+    batch.Flush();
+    ExpectNoPeerBytes();
+}
+
+TEST_F(SocketWriteBatchTest, scope_exit_flushes) {
+    {
+        brpc::Socket::WriteBatch batch;
+        ASSERT_EQ(0, WriteText("destructor flush"));
+        ExpectNoPeerBytes();
+    }
+    std::string actual;
+    ASSERT_TRUE(ReadExactly(16, &actual));
+    EXPECT_EQ("destructor flush", actual);
+    ASSERT_TRUE(WaitForDrain());
+}
+
+TEST_F(SocketWriteBatchTest, producers_append_fifo_behind_deferred_writer) {
+    brpc::Socket::WriteBatch batch;
+    ASSERT_EQ(0, WriteText("prefix\n"));
+    constexpr size_t kProducers = 4;
+    constexpr size_t kMessages = 32;
+    std::atomic<int> errors{0};
+    std::atomic<size_t> bytes{7};
+    std::vector<std::thread> producers;
+    for (size_t producer = 0; producer < kProducers; ++producer) {
+        producers.emplace_back([&, producer] {
+            for (size_t sequence = 0; sequence < kMessages; ++sequence) {
+                const std::string line = std::to_string(producer) + ":" +
+                                         std::to_string(sequence) + "\n";
+                bytes.fetch_add(line.size(), std::memory_order_relaxed);
+                if (WriteText(line) != 0) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& thread : producers) {
+        thread.join();
+    }
+    ASSERT_EQ(0, errors.load());
+    ExpectNoPeerBytes();
+    batch.Flush();
+    std::string actual;
+    ASSERT_TRUE(ReadExactly(bytes.load(), &actual));
+    std::istringstream input(actual);
+    std::string line;
+    ASSERT_TRUE(static_cast<bool>(std::getline(input, line)));
+    ASSERT_EQ("prefix", line);
+    std::array<size_t, kProducers> next{{0, 0, 0, 0}};
+    while (std::getline(input, line)) {
+        const size_t colon = line.find(':');
+        ASSERT_NE(std::string::npos, colon);
+        const size_t producer = strtoul(line.substr(0, colon).c_str(), nullptr, 10);
+        const size_t sequence = strtoul(line.substr(colon + 1).c_str(), nullptr, 10);
+        ASSERT_LT(producer, kProducers);
+        EXPECT_EQ(next[producer]++, sequence);
+    }
+    for (size_t count : next) {
+        EXPECT_EQ(kMessages, count);
+    }
+    ASSERT_TRUE(WaitForDrain());
+}
+
+TEST_F(SocketWriteBatchTest, nested_scope_preserves_outer_writer_order) {
+    brpc::Socket::WriteBatch outer;
+    ASSERT_EQ(0, WriteText("A"));
+    {
+        brpc::Socket::WriteBatch inner;
+        ASSERT_EQ(0, WriteText("B"));
+        inner.Flush();
+        // The outer scope still owns this Socket's first deferred writer.
+        ExpectNoPeerBytes();
+    }
+    ASSERT_EQ(0, WriteText("C"));
+    outer.Flush();
+    std::string actual;
+    ASSERT_TRUE(ReadExactly(3, &actual));
+    EXPECT_EQ("ABC", actual);
+    ASSERT_TRUE(WaitForDrain());
+}
+
+struct WriteBatchNotification {
+    bthread::CountdownEvent done{1};
+    std::atomic<int> error{-1};
+};
+
+static int OnWriteBatchNotification(bthread_id_t id, void* arg, int error_code,
+                                     const std::string&) {
+    auto* state = static_cast<WriteBatchNotification*>(arg);
+    state->error.store(error_code, std::memory_order_release);
+    const int result = bthread_id_unlock_and_destroy(id);
+    state->done.signal();
+    return result;
+}
+
+TEST_F(SocketWriteBatchTest, success_notification_flushes_ancestor_scope) {
+    WriteBatchNotification notification;
+    {
+        brpc::Socket::WriteBatch outer;
+        ASSERT_EQ(0, WriteText("outer|"));
+        {
+            brpc::Socket::WriteBatch inner;
+            bthread_id_t wait_id;
+            ASSERT_EQ(0, bthread_id_create2(
+                &wait_id, &notification, OnWriteBatchNotification));
+            brpc::Socket::WriteOptions options;
+            options.id_wait = wait_id;
+            options.notify_on_success = true;
+            EXPECT_EQ(0, WriteText("notify", &options));
+            // Must arrive while BOTH scopes are alive. A caller can join the
+            // notification here; deferring it behind outer would deadlock.
+            std::string actual;
+            EXPECT_TRUE(ReadExactly(12, &actual, 1000));
+            EXPECT_EQ("outer|notify", actual);
+            EXPECT_EQ(0, notification.done.timed_wait(butil::seconds_from_now(1)));
+        }
+    }
+    EXPECT_EQ(0, notification.done.timed_wait(butil::seconds_from_now(1)));
+    EXPECT_EQ(0, notification.error.load(std::memory_order_acquire));
+    ASSERT_TRUE(WaitForDrain());
+}
+
+TEST_F(SocketWriteBatchTest, failure_releases_deferred_writer_and_bytes) {
+    brpc::Socket::WriteBatch batch;
+    ASSERT_EQ(0, WriteText("first pending"));
+    ASSERT_EQ(0, WriteText("second pending"));
+    ExpectNoPeerBytes();
+    ASSERT_EQ(0, _socket->SetFailed(EPIPE, "test pending batch failure"));
+    const int failed_refs = RefCount();
+    EXPECT_NE(nullptr, _socket->_write_head.load(butil::memory_order_acquire));
+    batch.Flush();
+    EXPECT_EQ(nullptr, _socket->_write_head.load(butil::memory_order_acquire));
+    EXPECT_EQ(0, _socket->_unwritten_bytes.load(butil::memory_order_relaxed));
+    EXPECT_EQ(failed_refs - 1, RefCount());
+    batch.Flush();
+    EXPECT_EQ(failed_refs - 1, RefCount());
+}
+
+TEST_F(SocketWriteBatchTest, partial_write_drains_through_keepwrite) {
+    const int small_buffer = 1024;
+    ASSERT_EQ(0, setsockopt(_socket->fd(), SOL_SOCKET, SO_SNDBUF,
+                           &small_buffer, sizeof(small_buffer)));
+    const std::string expected = std::string(131071, 'a') +
+                                 std::string(131071, 'b') +
+                                 std::string(131071, 'c');
+    const int refs = RefCount();
+    {
+        brpc::Socket::WriteBatch batch;
+        ASSERT_EQ(0, WriteText(std::string(131071, 'a')));
+        ASSERT_EQ(0, WriteText(std::string(131071, 'b')));
+        ASSERT_EQ(0, WriteText(std::string(131071, 'c')));
+        batch.Flush();
+        // No peer has read yet; the tiny send buffer cannot contain all data.
+        EXPECT_GT(_socket->_unwritten_bytes.load(butil::memory_order_relaxed), 0);
+        EXPECT_NE(nullptr, _socket->_write_head.load(butil::memory_order_acquire));
+    }
+    std::string actual;
+    ASSERT_TRUE(ReadExactly(expected.size(), &actual, 5000)) << actual.size();
+    EXPECT_TRUE(actual == expected);
+    ASSERT_TRUE(WaitForDrain());
+    // KeepWrite releases its reference just after publishing the idle queue.
+    for (int i = 0; i < 1000 && RefCount() != refs; ++i) {
+        usleep(1000);
+    }
+    EXPECT_EQ(refs, RefCount());
+}
+
+TEST_F(SocketWriteBatchTest, full_kernel_buffer_eagain_keeps_all_bytes) {
+    const int small_buffer = 1024;
+    ASSERT_EQ(0, setsockopt(_socket->fd(), SOL_SOCKET, SO_SNDBUF,
+                           &small_buffer, sizeof(small_buffer)));
+    std::string prefix;
+    const std::string fill(1024, 'x');
+    bool full = false;
+    for (int attempt = 0; attempt < 1024; ++attempt) {
+        const ssize_t n = send(_socket->fd(), fill.data(), fill.size(), MSG_DONTWAIT);
+        if (n > 0) {
+            prefix.append(fill.data(), n);
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            full = true;
+            break;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            FAIL() << "Unexpected fill result=" << n << ": " << berror();
+        }
+    }
+    ASSERT_TRUE(full);
+    {
+        brpc::Socket::WriteBatch batch;
+        ASSERT_EQ(0, WriteText("after-full-buffer"));
+        batch.Flush();
+        EXPECT_NE(nullptr, _socket->_write_head.load(butil::memory_order_acquire));
+    }
+    const std::string expected = prefix + "after-full-buffer";
+    std::string actual;
+    ASSERT_TRUE(ReadExactly(expected.size(), &actual, 5000)) << actual.size();
+    EXPECT_TRUE(actual == expected);
+    ASSERT_TRUE(WaitForDrain());
+}
+
+TEST_F(SocketWriteBatchTest, no_scope_keeps_immediate_write_path) {
+    const int refs = RefCount();
+    ASSERT_EQ(0, WriteText("immediate"));
+    std::string actual;
+    ASSERT_TRUE(ReadExactly(9, &actual, 1000));
+    EXPECT_EQ("immediate", actual);
+    EXPECT_EQ(nullptr, _socket->_write_head.load(butil::memory_order_acquire));
+    EXPECT_EQ(refs, RefCount());
+}
+
+TEST_F(SocketWriteBatchTest, bthread_scope_does_not_defer_writes) {
+    struct Args {
+        brpc::Socket* socket;
+        bthread::CountdownEvent wrote{1};
+        bthread::CountdownEvent finish{1};
+        std::atomic<int> result{-1};
+    } args;
+    args.socket = _socket.get();
+    auto write = [](void* data) -> void* {
+        auto* args = static_cast<Args*>(data);
+        brpc::Socket::WriteBatch batch;
+        butil::IOBuf text;
+        text.append("bthread");
+        args->result.store(args->socket->Write(&text), std::memory_order_release);
+        args->wrote.signal();
+        args->finish.timed_wait(butil::seconds_from_now(3));
+        return nullptr;
+    };
+    bthread_t tid;
+    ASSERT_EQ(0, bthread_start_background(&tid, nullptr, write, &args));
+    EXPECT_EQ(0, args.wrote.timed_wait(butil::seconds_from_now(1)));
+    std::string actual;
+    EXPECT_TRUE(ReadExactly(7, &actual, 1000));
+    EXPECT_EQ("bthread", actual);
+    args.finish.signal();
+    EXPECT_EQ(0, bthread_join(tid, nullptr));
+    EXPECT_EQ(0, args.result.load(std::memory_order_acquire));
+    EXPECT_TRUE(WaitForDrain());
 }
 
 void EchoProcessHuluRequest(brpc::InputMessageBase* msg_base) {

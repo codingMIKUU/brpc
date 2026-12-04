@@ -151,19 +151,45 @@ schedulers from this benchmark's application/bthread/poller workers; it does not
 reserve CPUs from unrelated processes or interrupts. Optional native helper threads
 created later by a scheduler (for example lazy tracing collectors) need separate
 affinity handling. `BTHREAD_CONCURRENCY` and poller counts are not changed.
-On the server, RPC responses carrying simulated node/QP IDs are queued by
-connection and endpoint, then selected by a response scheduler before brpc writes
-them to the RDMA Socket. The connection key includes the peer IP/port so separate
-clients using the same simulated node/QP IDs do not share one response queue. Set
+On the server, RPC responses carrying simulated node/QP IDs are queued by actual
+producer pthread, connection and endpoint, then selected by a response scheduler.
+The connection key includes the peer IP/port so separate clients using the same
+simulated node/QP IDs do not share one response queue. All producer queues for
+one endpoint have the same consumer scheduler. Set
 the server's `--user_scheduler_num` to the desired response scheduler count; the
-server does not need `--socket_scheduler=true`. The server has one response queue
-per connection and simulated endpoint, so its `socket_worker_num` is not used.
+server does not need `--socket_scheduler=true`. Its response queues are created
+lazily per producer pthread/connection/endpoint; `socket_worker_num` is client-only.
+The producer pthread caches its Socket set in TLS. A generation token prevents
+stale cached pointers when a later benchmark reuses the same object address.
+Each producer/Socket queue is SPSC: release/acquire publication replaces the
+queue mutex, and 256-item blocks are reused instead of allocating each item.
+Only first-time registration takes a global lock. Consumers refresh their Socket
+list only after new registrations, and process at most 64 requests/responses per
+round, one per nonempty Socket on each pass. They sleep only after an empty pass
+and an arm/rescan check; the wake epoch prevents lost notifications. Completion
+only notifies the client scheduler when an engine changes from full to available.
+
+A scheduler round uses an opt-in `Socket::WriteBatch` scope. The first connected
+write owns the Socket's existing FIFO but defers its initial send until that round
+ends; later requests to the same Socket join the FIFO. Flush splices the queued
+requests in order and invokes one `DoWrite` per touched Socket. It flushes partial
+batches immediately instead of waiting to fill 64 entries. Backpressured tails
+retain their Socket reference and use the existing `KeepWrite` continuation.
+Writes that wait for successful-send notification (including traced responses)
+flush pending ancestor scopes first. No scope is used by the ordinary RC path.
+This batches existing byte-stream writes; it does not implement the paper's
+per-fragment round-robin service bound. RPC setup/serialization still runs during
+scheduler dispatch, and `KeepWrite` may handle unsent fragments after backpressure.
+
 `engine_request_depth` defaults to 32 and bounds the in-flight RPC requests per
 QP endpoint; queued Socket work waits for a slot, and the RPC completion returns
 it. In the RDMA transport, each endpoint also maintains a send-slot ring with
 `free`, `pending` and `in-flight` states. `--rdma_send_batch_size` controls how
 many WQEs are chained into one `ibv_post_send()` call (default 16); the chain
-tail is signaled and its CQE reclaims all preceding slots in that batch.
+tail is signaled and its CQE reclaims all preceding slots in that batch. WR and
+SGE scratch storage is reused per endpoint, and slot state changes/reclamation
+are protected once per batch rather than once per WR. Payload ownership remains
+in the send ring until its completion, independently of the scratch arrays.
 The scheduler mode prints queue-wait and enqueue-to-response latency alongside
 the existing RPC measurements. It schedules whole RPC requests through brpc
 Channels. To enable SEND for small writes and WRITE_WITH_IMM for larger writes,
@@ -195,6 +221,6 @@ cores are required):
 
 ```bash
 cmake -S . -B /path/to/performance-build -DBRPC_PERF_BUILD_TESTS=ON
-cmake --build /path/to/performance-build --target scheduler_cpu_affinity_test
+cmake --build /path/to/performance-build --target scheduler_cpu_affinity_test scheduler_queue_test
 (cd /path/to/performance-build && ctest --output-on-failure)
 ```

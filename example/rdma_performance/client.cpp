@@ -32,7 +32,9 @@
 #include "butil/logging.h"
 #include "brpc/rdma/rdma_helper.h"
 #include "brpc/server.h"
+#include "brpc/socket.h"
 #include "scheduler_cpu_affinity.h"
+#include "scheduler_queue.h"
 #include "brpc/channel.h"
 #include "bthread/bthread.h"
 #include "bvar/latency_recorder.h"
@@ -94,6 +96,7 @@ public:
         , _worker_limit(worker_num)
         , _request_depth(request_depth)
         , _scheduler_cpus(scheduler_cpus)
+        , _instance_id(rdma_performance::NextSchedulerInstanceId())
         , _stopping(false) {}
 
     ~UserSchedulerMode() { Stop(); }
@@ -199,11 +202,7 @@ public:
         }
         for (size_t i = 0; i < _schedulers.size(); ++i) {
             Scheduler* scheduler = _schedulers[i].get();
-            {
-                std::lock_guard<std::mutex> lock(scheduler->wake_mutex);
-                ++scheduler->wake_epoch;
-            }
-            scheduler->wake.notify_one();
+            scheduler->wakeup.Notify();
         }
         for (size_t i = 0; i < _schedulers.size(); ++i) {
             if (_schedulers[i]->thread.joinable()) {
@@ -227,6 +226,11 @@ public:
     int request_depth() const { return _request_depth; }
 
     void NextRoute(uint32_t* node_id, uint32_t* qp_id) {
+        if (_channels.size() == 1) {
+            *node_id = 0;
+            *qp_id = 0;
+            return;
+        }
         const uint64_t route = _route_cursor.fetch_add(1, std::memory_order_relaxed);
         const size_t channel_id = route % _channels.size();
         *node_id = static_cast<uint32_t>(channel_id / _qp_per_node);
@@ -242,12 +246,10 @@ public:
         Engine* engine = _engines[engine_id].get();
         const int previous = engine->in_flight.fetch_sub(1, std::memory_order_acq_rel);
         CHECK_GT(previous, 0);
-        Scheduler* scheduler = _schedulers[engine->owner_scheduler].get();
-        {
-            std::lock_guard<std::mutex> lock(scheduler->wake_mutex);
-            ++scheduler->wake_epoch;
+        // Only the full -> available transition can unblock the consumer.
+        if (previous == _request_depth) {
+            _schedulers[engine->owner_scheduler]->wakeup.Notify();
         }
-        scheduler->wake.notify_one();
     }
 
     bool Enqueue(int node_id, int qp_id,
@@ -261,22 +263,9 @@ public:
         }
         const size_t channel_id = static_cast<size_t>(node_id) * _qp_per_node + qp_id;
         LogicalSocket* socket = worker->sockets[channel_id].get();
-        {
-            std::lock_guard<std::mutex> lock(socket->mutex);
-            if (_stopping.load(std::memory_order_relaxed)) {
-                return false;
-            }
-            socket->queue.push_back(ScheduledWork{
-                butil::monotonic_time_us(),
-                static_cast<size_t>(node_id) * _qp_per_node + qp_id,
-                run, arg});
-        }
-        Scheduler* scheduler = _schedulers[socket->scheduler_id].get();
-        {
-            std::lock_guard<std::mutex> lock(scheduler->wake_mutex);
-            ++scheduler->wake_epoch;
-        }
-        scheduler->wake.notify_one();
+        socket->queue.Enqueue(ScheduledWork{
+            butil::monotonic_time_us(), channel_id, run, arg});
+        _schedulers[socket->scheduler_id]->wakeup.Notify();
         return true;
     }
 
@@ -292,8 +281,7 @@ private:
         LogicalSocket(int owner, size_t qp) : scheduler_id(owner), engine_id(qp) {}
         int scheduler_id;
         size_t engine_id;
-        std::mutex mutex;
-        std::deque<ScheduledWork> queue;
+        rdma_performance::SpscQueue<ScheduledWork> queue;
     };
 
     struct WorkerSocketSet {
@@ -308,22 +296,30 @@ private:
     };
 
     struct Scheduler {
-        std::vector<LogicalSocket*> sockets;
-        std::mutex sockets_mutex;
+        rdma_performance::SocketRegistry<LogicalSocket> registry;
         std::thread thread;
-        std::mutex wake_mutex;
-        std::condition_variable wake;
+        rdma_performance::SchedulerWakeup wakeup;
         std::promise<bool> affinity_startup;
-        uint64_t wake_epoch{0};
-        size_t cursor{0};
     };
 
     WorkerSocketSet* CurrentWorkerSockets() {
+        struct ThreadCache {
+            uint64_t instance_id{0};
+            WorkerSocketSet* worker{nullptr};
+        };
+        static thread_local ThreadCache cache;
+        if (cache.instance_id == _instance_id) {
+            return cache.worker;
+        }
+        // Registration is cold; afterwards the actual producer pthread finds
+        // its Socket set through TLS without taking the global map lock.
         const pthread_t self = pthread_self();
         std::lock_guard<std::mutex> lock(_worker_map_mutex);
         for (size_t i = 0; i < _workers.size(); ++i) {
             if (pthread_equal(_workers[i]->thread, self)) {
-                return _workers[i].get();
+                cache.instance_id = _instance_id;
+                cache.worker = _workers[i].get();
+                return cache.worker;
             }
         }
         if ((_worker_limit > 0 &&
@@ -340,19 +336,14 @@ private:
             const int owner = static_cast<int>(channel % _scheduler_num);
             worker->sockets[channel].reset(new LogicalSocket(owner, channel));
             Scheduler* scheduler = _schedulers[owner].get();
-            {
-                std::lock_guard<std::mutex> sockets_lock(scheduler->sockets_mutex);
-                scheduler->sockets.push_back(worker->sockets[channel].get());
-            }
-            {
-                std::lock_guard<std::mutex> wake_lock(scheduler->wake_mutex);
-                ++scheduler->wake_epoch;
-            }
-            scheduler->wake.notify_one();
+            scheduler->registry.Register(worker->sockets[channel].get());
+            scheduler->wakeup.Notify();
         }
         WorkerSocketSet* result = worker.get();
         const size_t worker_index = _workers.size();
         _workers.push_back(std::move(worker));
+        cache.instance_id = _instance_id;
+        cache.worker = result;
         LOG(INFO) << "Registered Socket owner pthread: worker=" << worker_index
                   << ", pthread=" << self
                   << ", capacity=" << worker_capacity();
@@ -368,59 +359,62 @@ private:
         if (!affinity_ok) {
             return;
         }
+        std::vector<LogicalSocket*> sockets;
+        uint64_t registry_generation = 0;
+        size_t cursor = 0;
+        const size_t dispatch_budget = 64;
         for (;;) {
-            uint64_t observed_epoch;
-            {
-                std::lock_guard<std::mutex> lock(scheduler->wake_mutex);
-                observed_epoch = scheduler->wake_epoch;
-            }
-
-            bool did_work = false;
-            std::vector<LogicalSocket*> sockets;
-            {
-                std::lock_guard<std::mutex> lock(scheduler->sockets_mutex);
-                sockets = scheduler->sockets;
-            }
+            scheduler->registry.Refresh(&sockets, &registry_generation);
             const size_t count = sockets.size();
-            for (size_t n = 0; n < count; ++n) {
-                const size_t pos = (scheduler->cursor + n) % count;
-                LogicalSocket* socket = sockets[pos];
+            size_t dispatched = 0;
+            size_t misses = 0;
+            brpc::Socket::WriteBatch write_batch;
+            while (count != 0 && dispatched < dispatch_budget && misses < count) {
+                if (cursor >= count) {
+                    cursor = 0;
+                }
+                LogicalSocket* socket = sockets[cursor++];
                 Engine* engine = _engines[socket->engine_id].get();
+                ScheduledWork work;
                 if (engine->in_flight.load(std::memory_order_acquire) >=
-                    _request_depth) {
+                        _request_depth || !socket->queue.Dequeue(work)) {
+                    ++misses;
                     continue;
                 }
-                ScheduledWork work;
-                {
-                    std::lock_guard<std::mutex> lock(socket->mutex);
-                    if (socket->queue.empty()) {
-                        continue;
-                    }
-                    work = std::move(socket->queue.front());
-                    socket->queue.pop_front();
-                }
+                misses = 0;
+                ++dispatched;
                 engine->in_flight.fetch_add(1, std::memory_order_acq_rel);
-                scheduler->cursor = (pos + 1) % count;
                 const int64_t now = butil::monotonic_time_us();
                 if (now >= work.enqueue_time_us) {
                     g_scheduler_queue_latency << (now - work.enqueue_time_us);
                 }
                 work.run(work.arg);
-                did_work = true;
-                break;
             }
-            if (did_work) {
+            write_batch.Flush();
+            if (dispatched != 0) {
                 continue;
             }
             if (_stopping.load(std::memory_order_acquire)) {
                 break;
             }
-
-            std::unique_lock<std::mutex> lock(scheduler->wake_mutex);
-            scheduler->wake.wait(lock, [this, scheduler, observed_epoch] {
-                return _stopping.load(std::memory_order_acquire) ||
-                       scheduler->wake_epoch != observed_epoch;
-            });
+            // Arm only after an empty pass. Rescan both queues and admission
+            // credits before sleeping to close the publish-vs-wait race.
+            const uint32_t epoch = scheduler->wakeup.PrepareWait();
+            scheduler->registry.Refresh(&sockets, &registry_generation);
+            bool has_work = false;
+            for (LogicalSocket* socket : sockets) {
+                if (_engines[socket->engine_id]->in_flight.load(
+                        std::memory_order_acquire) < _request_depth &&
+                    !socket->queue.Empty()) {
+                    has_work = true;
+                    break;
+                }
+            }
+            if (has_work || _stopping.load(std::memory_order_acquire)) {
+                scheduler->wakeup.CancelWait();
+                continue;
+            }
+            scheduler->wakeup.Wait(epoch);
         }
     }
 
@@ -430,6 +424,7 @@ private:
     const int _worker_limit;
     const int _request_depth;
     const std::vector<unsigned> _scheduler_cpus;
+    const uint64_t _instance_id;
     size_t _max_worker_sets{0};
     std::atomic<uint64_t> _route_cursor{0};
     std::atomic<bool> _stopping;

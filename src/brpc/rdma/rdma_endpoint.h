@@ -223,7 +223,9 @@ private:
     int SendImm(uint32_t imm);
     int PostSend(ibv_send_wr* wr, ibv_send_wr** bad);
     ssize_t CutFromIOBufListLegacy(butil::IOBuf** data, size_t ndata);
-    ssize_t CutFromIOBufListBatched(butil::IOBuf** data, size_t ndata);
+    ssize_t CutFromIOBufListBatched(butil::IOBuf** data, size_t ndata,
+                                   int max_sge);
+    bool PrepareSendScratch(size_t ndata, size_t batch_limit, int max_sge);
     int PrepareRdmaWriteSlots();
     void ReleaseRdmaWriteSlots();
 
@@ -355,6 +357,20 @@ private:
     std::vector<uint8_t> _sq_slot_state;
     std::mutex _sq_slot_state_mutex;
     std::mutex _post_send_mutex;
+
+    // Socket serializes data writers. Only that writer accesses this reusable
+    // verbs scratch; CQ polling owns the payload slots, not these descriptors.
+    // ibv_post_send consumes the descriptor chain synchronously, so a later
+    // data writer can reuse it even while earlier payloads remain in flight.
+    struct SendWrScratch {
+        ibv_send_wr wr{};
+        uint16_t slot{0};
+        size_t payload_size{0};
+    };
+    std::vector<SendWrScratch> _send_wr_scratch;
+    std::vector<ibv_sge> _send_sge_scratch;
+    std::vector<uint8_t> _send_write_request;
+
 
     // The number of events requiring ack.
     unsigned int _send_cq_events;

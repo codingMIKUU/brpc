@@ -3770,6 +3770,237 @@ TEST_F(RdmaTest, ordinary_post_disables_inline_and_preserves_metadata) {
     resource.qp = nullptr;
 }
 
+
+namespace {
+struct CapturedSchedulerWr {
+    ibv_wr_opcode opcode;
+    uint32_t flags;
+    uint64_t wr_id;
+    uint64_t remote_address;
+    uint32_t immediate;
+    std::string payload;
+};
+
+static std::vector<std::vector<CapturedSchedulerWr> > scheduler_posts;
+static rdma::RdmaEndpoint* scheduler_complete_during_post = nullptr;
+
+static int CaptureSchedulerBatch(ibv_qp*, ibv_send_wr* wr, ibv_send_wr**) {
+    scheduler_posts.emplace_back();
+    for (ibv_send_wr* current = wr; current != nullptr; current = current->next) {
+        CapturedSchedulerWr captured{};
+        captured.opcode = current->opcode;
+        captured.flags = current->send_flags;
+        captured.wr_id = current->wr_id;
+        captured.remote_address = current->wr.rdma.remote_addr;
+        captured.immediate = butil::NetToHost32(current->imm_data);
+        for (int i = 0; i < current->num_sge; ++i) {
+            captured.payload.append(
+                reinterpret_cast<const char*>(current->sg_list[i].addr),
+                current->sg_list[i].length);
+        }
+        scheduler_posts.back().push_back(captured);
+        if (scheduler_complete_during_post != nullptr &&
+            (current->send_flags & IBV_SEND_SIGNALED)) {
+            ibv_wc completion{};
+            completion.opcode = current->opcode == IBV_WR_RDMA_WRITE_WITH_IMM ?
+                IBV_WC_RDMA_WRITE : IBV_WC_SEND;
+            completion.wr_id = current->wr_id;
+            EXPECT_EQ(0, scheduler_complete_during_post->HandleCompletion(completion));
+        }
+    }
+    return 0;
+}
+
+// No RNIC or registered memory is needed: user-data metadata supplies a dummy
+// lkey and the provider synchronously inspects the descriptor/SGE chain.
+struct SchedulerBatchEndpoint {
+    SchedulerBatchEndpoint() : endpoint(nullptr, true) {
+        context.ops.post_send = CaptureSchedulerBatch;
+        qp.context = &context;
+        resource.qp = &qp;
+        endpoint._resource = &resource;
+        endpoint._sq_size = 16;
+        endpoint._sbuf.resize(13);
+        endpoint._sq_slot_state.assign(13, rdma::RdmaEndpoint::WQE_FREE);
+        endpoint._remote_recv_block_size = 64;
+        endpoint._local_window_capacity = 128;
+        endpoint._remote_window_capacity = 128;
+        endpoint._sq_window_size.store(8);
+        endpoint._remote_rq_window_size.store(8);
+        scheduler_posts.clear();
+        scheduler_complete_during_post = nullptr;
+    }
+    ~SchedulerBatchEndpoint() {
+        scheduler_complete_during_post = nullptr;
+        endpoint._resource = nullptr;
+        resource.qp = nullptr;
+    }
+    ibv_context context{};
+    ibv_qp qp{};
+    rdma::RdmaResource resource;
+    rdma::RdmaEndpoint endpoint;
+};
+
+static void AppendFakeRegistered(butil::IOBuf* buffer, const std::string& data) {
+    char* bytes = new char[data.size()];
+    memcpy(bytes, data.data(), data.size());
+    EXPECT_EQ(0, buffer->append_user_data_with_meta(
+        bytes, data.size(), [](void* p) { delete[] static_cast<char*>(p); }, 123));
+}
+}  // namespace
+
+TEST_F(RdmaTest, scheduler_send_scratch_reused_without_shrinking) {
+    rdma::RdmaEndpoint endpoint(nullptr, true);
+    ASSERT_TRUE(endpoint.PrepareSendScratch(32, 16, 2));
+    auto* const wrs = endpoint._send_wr_scratch.data();
+    auto* const sges = endpoint._send_sge_scratch.data();
+    auto* const kinds = endpoint._send_write_request.data();
+    for (int i = 0; i < 1000; ++i) {
+        ASSERT_TRUE(endpoint.PrepareSendScratch(1, 1, 1));
+        ASSERT_TRUE(endpoint.PrepareSendScratch(32, 16, 2));
+        EXPECT_EQ(wrs, endpoint._send_wr_scratch.data());
+        EXPECT_EQ(sges, endpoint._send_sge_scratch.data());
+        EXPECT_EQ(kinds, endpoint._send_write_request.data());
+    }
+    EXPECT_FALSE(endpoint.PrepareSendScratch(1, 16, 0));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_FALSE(endpoint.PrepareSendScratch(1, 257, 2));
+    EXPECT_FALSE(endpoint.PrepareSendScratch(0, 16, 2));
+}
+
+TEST_F(RdmaTest, scheduler_send_chain_preserves_order_and_reclaims_batches) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_send_batch_size = 2;
+    SchedulerBatchEndpoint test;
+    butil::IOBuf buffers[5];
+    butil::IOBuf* inputs[5];
+    for (size_t i = 0; i < 5; ++i) {
+        AppendFakeRegistered(&buffers[i], std::string(64, 'a' + i));
+        inputs[i] = &buffers[i];
+    }
+    ASSERT_EQ(320, test.endpoint.CutFromIOBufListBatched(inputs, 5, 2));
+    ASSERT_EQ(3u, scheduler_posts.size());
+    ASSERT_EQ(2u, scheduler_posts[0].size());
+    ASSERT_EQ(2u, scheduler_posts[1].size());
+    ASSERT_EQ(1u, scheduler_posts[2].size());
+    size_t index = 0;
+    for (const auto& batch : scheduler_posts) {
+        for (size_t j = 0; j < batch.size(); ++j, ++index) {
+            EXPECT_EQ(std::string(64, 'a' + index), batch[j].payload);
+            EXPECT_EQ(IBV_WR_SEND_WITH_IMM, batch[j].opcode);
+            EXPECT_EQ(j + 1 == batch.size(),
+                      (batch[j].flags & IBV_SEND_SIGNALED) != 0);
+        }
+        EXPECT_EQ(batch.size(), batch.back().wr_id);
+        ibv_wc completion{};
+        completion.opcode = IBV_WC_SEND;
+        completion.wr_id = batch.back().wr_id;
+        EXPECT_EQ(0, test.endpoint.HandleCompletion(completion));
+    }
+    EXPECT_EQ(8u, test.endpoint._sq_window_size.load());
+    EXPECT_EQ(3u, test.endpoint._remote_rq_window_size.load());
+    for (size_t i = 0; i < test.endpoint._sbuf.size(); ++i) {
+        EXPECT_TRUE(test.endpoint._sbuf[i].empty());
+        EXPECT_EQ(rdma::RdmaEndpoint::WQE_FREE, test.endpoint._sq_slot_state[i]);
+    }
+}
+
+TEST_F(RdmaTest, scheduler_batch_wrap_and_completion_before_post_return) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_send_batch_size = 4;
+    SchedulerBatchEndpoint test;
+    test.endpoint._remote_recv_block_size = 4;
+    test.endpoint._sq_current = 11;
+    test.endpoint._sq_sent = 11;
+    scheduler_complete_during_post = &test.endpoint;
+    butil::IOBuf data;
+    AppendFakeRegistered(&data, "abcdefghijkl");
+    butil::IOBuf* inputs[] = {&data};
+    ASSERT_EQ(12, test.endpoint.CutFromIOBufListBatched(inputs, 1, 2));
+    ASSERT_EQ(1u, scheduler_posts.size());
+    ASSERT_EQ(3u, scheduler_posts[0].size());
+    EXPECT_EQ("abcd", scheduler_posts[0][0].payload);
+    EXPECT_EQ("efgh", scheduler_posts[0][1].payload);
+    EXPECT_EQ("ijkl", scheduler_posts[0][2].payload);
+    EXPECT_EQ(1, test.endpoint._sq_current);
+    EXPECT_EQ(1, test.endpoint._sq_sent);
+    EXPECT_EQ(8u, test.endpoint._sq_window_size.load());
+    for (uint8_t state : test.endpoint._sq_slot_state) {
+        EXPECT_EQ(rdma::RdmaEndpoint::WQE_FREE, state);
+    }
+}
+
+TEST_F(RdmaTest, scheduler_batch_stops_at_credits_and_resumes_remaining_bytes) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_send_batch_size = 16;
+    SchedulerBatchEndpoint test;
+    test.endpoint._sq_window_size.store(1);
+    test.endpoint._remote_rq_window_size.store(1);
+    butil::IOBuf empty;
+    butil::IOBuf data;
+    AppendFakeRegistered(&data, std::string(128, 'z'));
+    butil::IOBuf* inputs[] = {&empty, &data, &empty};
+    ASSERT_EQ(64, test.endpoint.CutFromIOBufListBatched(inputs, 3, 2));
+    EXPECT_EQ(64u, data.size());
+    EXPECT_EQ(0u, test.endpoint._sq_window_size.load());
+    ASSERT_EQ(1u, scheduler_posts.size());
+    ASSERT_EQ(1u, scheduler_posts[0].size());
+    EXPECT_EQ(-1, test.endpoint.CutFromIOBufListBatched(inputs, 3, 2));
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_EQ(1u, scheduler_posts.size());
+    ibv_wc completion{};
+    completion.opcode = IBV_WC_SEND;
+    completion.wr_id = 1;
+    ASSERT_EQ(0, test.endpoint.HandleCompletion(completion));
+    test.endpoint._remote_rq_window_size.store(1);
+    ASSERT_EQ(64, test.endpoint.CutFromIOBufListBatched(inputs, 3, 2));
+    EXPECT_TRUE(data.empty());
+    EXPECT_EQ(2u, scheduler_posts.size());
+    ASSERT_EQ(0, test.endpoint.HandleCompletion(completion));
+    EXPECT_EQ(1u, test.endpoint._sq_window_size.load());
+    for (uint8_t state : test.endpoint._sq_slot_state) {
+        EXPECT_EQ(rdma::RdmaEndpoint::WQE_FREE, state);
+    }
+}
+
+TEST_F(RdmaTest, scheduler_chain_respects_send_write_boundaries) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_send_batch_size = 4;
+    rdma::FLAGS_rdma_write_threshold = 16;
+    SchedulerBatchEndpoint test;
+    test.endpoint._write_mode_enabled = true;
+    for (size_t i = 0; i < 16; ++i) {
+        test.endpoint._remote_write_slots.push_back({4096 + i * 64, 789});
+    }
+    butil::IOBuf buffers[4];
+    butil::IOBuf* inputs[4];
+    for (size_t i = 0; i < 4; ++i) {
+        AppendFakeRegistered(&buffers[i], std::string(i % 2 == 0 ? 8 : 20, 'a' + i));
+        inputs[i] = &buffers[i];
+    }
+    ASSERT_EQ(56, test.endpoint.CutFromIOBufListBatched(inputs, 4, 8));
+    ASSERT_EQ(1u, scheduler_posts.size());
+    ASSERT_EQ(4u, scheduler_posts[0].size());
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(i % 2 == 0 ? IBV_WR_SEND_WITH_IMM : IBV_WR_RDMA_WRITE_WITH_IMM,
+                  scheduler_posts[0][i].opcode);
+        EXPECT_EQ(std::string(i % 2 == 0 ? 8 : 20, 'a' + i),
+                  scheduler_posts[0][i].payload);
+        if (i % 2 != 0) {
+            EXPECT_EQ(4096u + i * 64, scheduler_posts[0][i].remote_address);
+            EXPECT_EQ(20u, scheduler_posts[0][i].immediate >> 16);
+        }
+    }
+    ibv_wc completion{};
+    completion.opcode = IBV_WC_RDMA_WRITE;
+    completion.wr_id = scheduler_posts[0].back().wr_id;
+    EXPECT_EQ(0, test.endpoint.HandleCompletion(completion));
+    EXPECT_EQ(8u, test.endpoint._sq_window_size.load());
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_TRUE(test.endpoint._sbuf[i].empty());
+    }
+}
+
 TEST_F(RdmaTest, hollow_failed_init_cleanup_tolerates_missing_poller_group) {
     GFLAGS_NAMESPACE::FlagSaver flags;
     rdma::FLAGS_rdma_use_polling = true;

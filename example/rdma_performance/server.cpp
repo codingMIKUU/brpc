@@ -17,12 +17,11 @@
 
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -33,7 +32,9 @@
 #include "butil/time.h"
 #include "brpc/closure_guard.h"
 #include "brpc/server.h"
+#include "brpc/socket.h"
 #include "scheduler_cpu_affinity.h"
+#include "scheduler_queue.h"
 #include "bvar/variable.h"
 #include "test.pb.h"
 
@@ -55,6 +56,7 @@ public:
                             const std::vector<unsigned>& scheduler_cpus)
         : _scheduler_num(scheduler_num)
         , _scheduler_cpus(scheduler_cpus)
+        , _instance_id(rdma_performance::NextSchedulerInstanceId())
         , _stopping(false) {}
 
     ~ServerResponseScheduler() { Stop(); }
@@ -69,31 +71,19 @@ public:
             return false;
         }
         const SocketKey key = {butil::ip2int(peer.ip), peer.port, node_id, qp_id};
-        const uint64_t route =
-            static_cast<uint64_t>(key.peer_ip) * 2654435761ULL +
-            static_cast<uint64_t>(key.peer_port) * 2246822519ULL +
-            static_cast<uint64_t>(node_id) * 3266489917ULL + qp_id;
-        LogicalSocket* socket = GetOrCreateSocket(
-            key, static_cast<int>(route % static_cast<uint64_t>(_scheduler_num)));
+        LogicalSocket* socket = CurrentProducerSocket(key);
         if (socket == nullptr) {
             return false;
         }
-        {
-            std::lock_guard<std::mutex> lock(socket->mutex);
-            if (_stopping.load(std::memory_order_relaxed)) {
-                return false;
-            }
-            socket->queue.push_back(done);
-        }
-        Scheduler* scheduler = _schedulers[socket->scheduler_id].get();
-        {
-            std::lock_guard<std::mutex> lock(scheduler->wake_mutex);
-            ++scheduler->wake_epoch;
-        }
-        scheduler->wake.notify_one();
+        // This pthread is the sole producer of this queue. Its scheduler is
+        // the sole consumer; publishing the queue entry supplies synchronization.
+        socket->queue.Enqueue(done);
+        _schedulers[socket->scheduler_id]->wake.Notify();
         return true;
     }
 
+    // Called after Server::Join(), when request producers have stopped. Every
+    // accepted callback is drained before its queue storage can be destroyed.
     void Stop() {
         std::vector<Scheduler*> schedulers;
         {
@@ -109,11 +99,7 @@ public:
             }
         }
         for (Scheduler* scheduler : schedulers) {
-            {
-                std::lock_guard<std::mutex> lock(scheduler->wake_mutex);
-                ++scheduler->wake_epoch;
-            }
-            scheduler->wake.notify_one();
+            scheduler->wake.Notify();
         }
         for (Scheduler* scheduler : schedulers) {
             if (scheduler->thread.joinable()) {
@@ -150,20 +136,22 @@ private:
 
     struct LogicalSocket {
         explicit LogicalSocket(int owner) : scheduler_id(owner) {}
-        int scheduler_id;
-        std::mutex mutex;
-        std::deque<google::protobuf::Closure*> queue;
+        const int scheduler_id;
+        rdma_performance::SpscQueue<google::protobuf::Closure*> queue;
+    };
+
+    struct ProducerCache {
+        uint64_t instance_id{0};
+        SocketKey last_key{};
+        LogicalSocket* last_socket{nullptr};
+        std::unordered_map<SocketKey, LogicalSocket*, SocketKeyHash> sockets;
     };
 
     struct Scheduler {
-        std::vector<LogicalSocket*> sockets;
-        std::mutex sockets_mutex;
+        rdma_performance::SocketRegistry<LogicalSocket> registry;
         std::thread thread;
-        std::mutex wake_mutex;
-        std::condition_variable wake;
+        rdma_performance::SchedulerWakeup wake;
         std::promise<bool> affinity_startup;
-        uint64_t wake_epoch{0};
-        size_t cursor{0};
     };
 
     bool EnsureStarted() {
@@ -186,23 +174,27 @@ private:
         }
         std::vector<std::future<bool> > startup;
         startup.reserve(_scheduler_num);
-        for (int i = 0; i < _scheduler_num; ++i) {
-            startup.push_back(_schedulers[i]->affinity_startup.get_future());
-            _schedulers[i]->thread = std::thread(
-                &ServerResponseScheduler::Run, this, i);
-        }
+        size_t launched = 0;
         bool affinity_ok = true;
-        for (size_t i = 0; i < startup.size(); ++i) {
+        try {
+            for (int i = 0; i < _scheduler_num; ++i) {
+                startup.push_back(_schedulers[i]->affinity_startup.get_future());
+                _schedulers[i]->thread = std::thread(
+                    &ServerResponseScheduler::Run, this, i);
+                ++launched;
+            }
+        } catch (const std::system_error& error) {
+            LOG(ERROR) << "Failed to create server response scheduler: "
+                       << error.what();
+            affinity_ok = false;
+        }
+        for (size_t i = 0; i < launched; ++i) {
             affinity_ok = startup[i].get() && affinity_ok;
         }
         if (!affinity_ok) {
             _stopping.store(true, std::memory_order_release);
             for (const auto& scheduler : _schedulers) {
-                {
-                    std::lock_guard<std::mutex> wake_lock(scheduler->wake_mutex);
-                    ++scheduler->wake_epoch;
-                }
-                scheduler->wake.notify_one();
+                scheduler->wake.Notify();
             }
             for (const auto& scheduler : _schedulers) {
                 if (scheduler->thread.joinable()) {
@@ -218,25 +210,45 @@ private:
         return true;
     }
 
-    LogicalSocket* GetOrCreateSocket(const SocketKey& key, int owner) {
-        std::lock_guard<std::mutex> lock(_sockets_mutex);
-        auto it = _sockets.find(key);
-        if (it != _sockets.end()) {
-            return it->second.get();
+    LogicalSocket* CurrentProducerSocket(const SocketKey& key) {
+        // Cache belongs to the actual pthread, not a bthread which may migrate.
+        // A generation protects against reusing this object's address in a later
+        // benchmark run while the worker pthread and its TLS remain alive.
+        static thread_local ProducerCache cache;
+        if (cache.instance_id != _instance_id) {
+            cache.sockets.clear();
+            cache.last_socket = nullptr;
+            cache.instance_id = _instance_id;
         }
+        if (cache.last_socket != nullptr && cache.last_key == key) {
+            return cache.last_socket;
+        }
+        auto found = cache.sockets.find(key);
+        if (found != cache.sockets.end()) {
+            cache.last_key = key;
+            cache.last_socket = found->second;
+            return found->second;
+        }
+        // Every producer for an endpoint has the same consumer. Response
+        // callbacks for that endpoint are dispatched by one scheduler.
+        const uint64_t route =
+            static_cast<uint64_t>(key.peer_ip) * 2654435761ULL +
+            static_cast<uint64_t>(key.peer_port) * 2246822519ULL +
+            static_cast<uint64_t>(key.node_id) * 3266489917ULL + key.qp_id;
+        const int owner = static_cast<int>(
+            route % static_cast<uint64_t>(_scheduler_num));
         std::unique_ptr<LogicalSocket> fresh(new LogicalSocket(owner));
         LogicalSocket* result = fresh.get();
-        _sockets.emplace(key, std::move(fresh));
-        Scheduler* scheduler = _schedulers[owner].get();
         {
-            std::lock_guard<std::mutex> sockets_lock(scheduler->sockets_mutex);
-            scheduler->sockets.push_back(result);
+            std::lock_guard<std::mutex> lock(_socket_owners_mutex);
+            _socket_owners.push_back(std::move(fresh));
         }
-        {
-            std::lock_guard<std::mutex> wake_lock(scheduler->wake_mutex);
-            ++scheduler->wake_epoch;
-        }
-        scheduler->wake.notify_one();
+        cache.sockets.emplace(key, result);
+        cache.last_key = key;
+        cache.last_socket = result;
+        // Registry publication happens only once per producer/endpoint pair.
+        // The subsequent Enqueue notification also covers the new registration.
+        _schedulers[owner]->registry.Register(result);
         return result;
     }
 
@@ -249,60 +261,67 @@ private:
         if (!affinity_ok) {
             return;
         }
+        std::vector<LogicalSocket*> sockets;
+        uint64_t registry_generation = 0;
+        size_t cursor = 0;
+        const size_t dispatch_budget = 64;
         for (;;) {
-            uint64_t observed_epoch;
-            {
-                std::lock_guard<std::mutex> lock(scheduler->wake_mutex);
-                observed_epoch = scheduler->wake_epoch;
-            }
-            std::vector<LogicalSocket*> sockets;
-            {
-                std::lock_guard<std::mutex> lock(scheduler->sockets_mutex);
-                sockets = scheduler->sockets;
-            }
-            bool did_work = false;
+            scheduler->registry.Refresh(&sockets, &registry_generation);
             const size_t count = sockets.size();
-            for (size_t n = 0; n < count; ++n) {
-                const size_t pos = (scheduler->cursor + n) % count;
-                LogicalSocket* socket = sockets[pos];
-                google::protobuf::Closure* done = nullptr;
-                {
-                    std::lock_guard<std::mutex> lock(socket->mutex);
-                    if (!socket->queue.empty()) {
-                        done = socket->queue.front();
-                        socket->queue.pop_front();
-                    }
+            size_t empty_scans = 0;
+            size_t dispatched = 0;
+            brpc::Socket::WriteBatch write_batch;
+            // Round robin remains fair across producer queues, but amortize
+            // registry checks and wait bookkeeping across a bounded batch.
+            while (count != 0 && empty_scans < count &&
+                   dispatched < dispatch_budget) {
+                LogicalSocket* socket = sockets[cursor];
+                if (++cursor == count) {
+                    cursor = 0;
                 }
-                if (done == nullptr) {
+                google::protobuf::Closure* done = nullptr;
+                if (!socket->queue.Dequeue(done)) {
+                    ++empty_scans;
                     continue;
                 }
-                scheduler->cursor = (pos + 1) % count;
+                empty_scans = 0;
+                ++dispatched;
                 done->Run();
-                did_work = true;
-                break;
             }
-            if (did_work) {
+            write_batch.Flush();
+            if (dispatched != 0) {
                 continue;
             }
             if (_stopping.load(std::memory_order_acquire)) {
                 break;
             }
-            std::unique_lock<std::mutex> lock(scheduler->wake_mutex);
-            scheduler->wake.wait(lock, [this, scheduler, observed_epoch] {
-                return _stopping.load(std::memory_order_acquire) ||
-                       scheduler->wake_epoch != observed_epoch;
-            });
+            // Arm first, then rescan: a producer publishing between the scan
+            // and futex wait changes the epoch, so its notification cannot be lost.
+            const uint32_t epoch = scheduler->wake.PrepareWait();
+            scheduler->registry.Refresh(&sockets, &registry_generation);
+            bool has_work = false;
+            for (LogicalSocket* socket : sockets) {
+                if (!socket->queue.Empty()) {
+                    has_work = true;
+                    break;
+                }
+            }
+            if (has_work || _stopping.load(std::memory_order_acquire)) {
+                scheduler->wake.CancelWait();
+                continue;
+            }
+            scheduler->wake.Wait(epoch);
         }
     }
 
     const int _scheduler_num;
     const std::vector<unsigned> _scheduler_cpus;
+    const uint64_t _instance_id;
     std::atomic<bool> _stopping;
     std::atomic<bool> _started{false};
     std::mutex _state_mutex;
-    std::mutex _sockets_mutex;
-    std::unordered_map<SocketKey, std::unique_ptr<LogicalSocket>,
-                       SocketKeyHash> _sockets;
+    std::mutex _socket_owners_mutex;
+    std::vector<std::unique_ptr<LogicalSocket> > _socket_owners;
     std::vector<std::unique_ptr<Scheduler> > _schedulers;
 };
 

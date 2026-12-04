@@ -497,6 +497,91 @@ Socket::Socket(Forbidden f)
     _fd_input_processor.Init(this, InputMessengerProcessor::STREAM_TCP_FD);
 }
 
+// Only explicitly scoped scheduler calls use deferred writes. Ordinary RC
+// calls do not create a scope and keep their existing immediate-write path.
+static thread_local Socket::WriteBatch* tls_socket_write_batch = nullptr;
+
+Socket::WriteBatch::WriteBatch()
+    : _previous(tls_socket_write_batch)
+    , _enabled(bthread_self() == 0)
+    , _size(0) {
+    if (_enabled) {
+        tls_socket_write_batch = this;
+    }
+}
+
+Socket::WriteBatch::~WriteBatch() {
+    Flush();
+    if (_enabled) {
+        tls_socket_write_batch = _previous;
+    }
+}
+
+void Socket::WriteBatch::Flush() {
+    if (!_enabled || _size == 0) {
+        return;
+    }
+    WriteBatch* saved_scope = tls_socket_write_batch;
+    tls_socket_write_batch = nullptr;
+    const size_t count = _size;
+    _size = 0;
+    for (size_t i = 0; i < count; ++i) {
+        WriteRequest* req = _requests[i];
+        SocketUniquePtr socket(req->get_socket());
+        if (socket->Failed()) {
+            socket->ReleaseAllFailedWriteRequests(req);
+            continue;
+        }
+        WriteRequest* tail = nullptr;
+        // Besides checking completion, this splices newly appended requests
+        // into a FIFO chain and calls Setup in that same order.
+        if (socket->IsWriteComplete(req, true, &tail)) {
+            socket->ReturnSuccessfulWriteRequest(req);
+            continue;
+        }
+        const ssize_t nw = socket->DoWrite(req);
+        if (nw < 0 && errno != EAGAIN && errno != EOVERCROWDED) {
+            const int code = errno;
+            socket->SetFailed(code, "Fail to flush Socket batch: %s", berror(code));
+            socket->ReleaseAllFailedWriteRequests(req);
+            continue;
+        }
+        if (nw >= 0) {
+            socket->AddOutputBytes(nw);
+        }
+        bool shutdown = false;
+        while (req != tail && req->data.empty()) {
+            WriteRequest* saved_req = req;
+            shutdown = req->need_shutdown_write();
+            req = req->next.load(butil::memory_order_relaxed);
+            socket->ReturnSuccessfulWriteRequest(saved_req);
+            if (shutdown) {
+                break;
+            }
+        }
+        if (shutdown) {
+            socket->ReleaseAllFailedWriteRequests(req);
+            continue;
+        }
+        if (socket->IsWriteComplete(tail, req == tail, &tail)) {
+            socket->ReturnSuccessfulWriteRequest(req);
+            continue;
+        }
+        // One bounded send attempt per touched Socket: never hold up all
+        // other QPs while waiting for credits on this one. Keep the existing
+        // writer reference and FIFO chain when delegating the unsent tail.
+        req->set_socket(socket.release());
+        bthread_t tid;
+        bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+        bthread_attr_set_name(&attr, "KeepWrite");
+        if (bthread_start_background(&tid, &attr, Socket::KeepWrite, req) != 0) {
+            LOG(FATAL) << "Fail to start KeepWrite for Socket batch";
+            Socket::KeepWrite(req);
+        }
+    }
+    tls_socket_write_batch = saved_scope;
+}
+
 Socket::~Socket() {
     pthread_mutex_destroy(&_id_wait_list_mutex);
     bthread::butex_destroy(_epollout_butex);
@@ -1725,6 +1810,15 @@ int Socket::Write(SocketMessagePtr<>& msg, const WriteOptions* options_in) {
 }
 
 int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
+    // A caller requesting successful-write notification may synchronously join
+    // that notification (e.g. traced server responses). It must not queue behind
+    // a deferred writer owned by this same thread, including an outer scope.
+    if (opt.notify_on_success) {
+        for (WriteBatch* batch = tls_socket_write_batch; batch != nullptr;
+             batch = batch->_previous) {
+            batch->Flush();
+        }
+    }
     // Publish *req, and acquire the previous writer's state when taking
     // ownership of an idle queue.
     WriteRequest* const prev_head = _write_head.exchange(req, butil::memory_order_acq_rel);
@@ -1771,7 +1865,17 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
     // which is assumed to run before any SocketMessage.AppendAndDestroySelf()
     // in some protocols(namely RTMP).
     req->Setup(this);
-    
+
+    if (tls_socket_write_batch != nullptr &&
+        tls_socket_write_batch->_size < WriteBatch::MAX_SOCKETS &&
+        !opt.write_in_background && !opt.notify_on_success &&
+        !req->need_shutdown_write() && ssl_state() == SSL_OFF && !_conn) {
+        ReAddress(&ptr_for_keep_write);
+        req->set_socket(ptr_for_keep_write.release());
+        tls_socket_write_batch->_requests[tls_socket_write_batch->_size++] = req;
+        return 0;
+    }
+
     if (opt.write_in_background || ssl_state() != SSL_OFF) {
         // Writing into SSL may block the current bthread, always write
         // in the background.
