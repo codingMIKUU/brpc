@@ -127,6 +127,7 @@ Example with one server simulating eight remote nodes and four schedulers:
 RDMA_DEVICE=mlx5_1 SERVER=192.168.1.5:8002 bash run_hollow.sh client rc \
   --socket_scheduler=true --simulated_node_num=8 --qp_per_node=1 \
   --user_scheduler_num=4 --socket_worker_num=16 \
+  --scheduler_cpu_set=auto \
   --thread_num=256 --queue_depth=8 --attachment_size=8192 \
   --echo_attachment=true --test_seconds=60
 ```
@@ -137,6 +138,24 @@ producer pthreads observed at enqueue time. `socket_worker_num=0` permits dynami
 growth; a positive value is a hard maximum. Producer bthreads can migrate, so a
 migrated bthread uses the set belonging to the pthread currently executing it.
 `thread_num` controls producer bthreads and does not determine the owner count.
+Set `--scheduler_cpu_set=auto` on both client and server to reserve one physical
+core per user scheduler. The chosen CPUs are taken from the process's current
+NUMA/CPU affinity, each scheduler thread is pinned to one reserved CPU, and those
+cores plus their SMT siblings are removed from the bthread worker CPU set. Existing
+process threads and the startup thread are restricted to the remaining worker
+CPUs, so they cannot compete with the scheduler threads. An explicit CPU list can
+replace `auto`; it must name at least one distinct physical core per scheduler and
+must be inside the process's allowed CPU set. With `run_hollow.sh`, `CPU_LIST`
+must include both worker CPUs and the requested scheduler CPUs. This isolates
+schedulers from threads in this benchmark process; it does not reserve CPUs from
+unrelated system processes.
+On the server, RPC responses carrying simulated node/QP IDs are queued by
+connection and endpoint, then selected by a response scheduler before brpc writes
+them to the RDMA Socket. The connection key includes the peer IP/port so separate
+clients using the same simulated node/QP IDs do not share one response queue. Set
+the server's `--user_scheduler_num` to the desired response scheduler count; the
+server does not need `--socket_scheduler=true`. The server has one response queue
+per connection and simulated endpoint, so its `socket_worker_num` is not used.
 `engine_request_depth` defaults to 32 and bounds the in-flight RPC requests per
 QP endpoint; queued Socket work waits for a slot, and the RPC completion returns
 it. In the RDMA transport, each endpoint also maintains a send-slot ring with
@@ -147,9 +166,7 @@ The scheduler mode prints queue-wait and enqueue-to-response latency alongside
 the existing RPC measurements. It schedules whole RPC requests through brpc
 Channels. To enable SEND for small writes and WRITE_WITH_IMM for larger writes,
 set the same positive `--rdma_write_threshold` on both client and server. The
-threshold is checked against each Socket `WriteRequest` wire-buffer size,
-including RPC framing, rather than the sum of queued requests or attachment size.
-The v3 handshake exchanges each endpoint's RQ-slot address/rkey ring; each write
+v3 handshake exchanges each endpoint's RQ-slot address/rkey ring; each write
 fragment is capped at 65535 bytes and carries its fragment length and ACK count
 in the immediate field. The receive CQ copies completed write fragments into
 the existing RPC byte stream, reposts the consumed RQ slot, and returns credits.

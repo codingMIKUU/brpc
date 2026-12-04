@@ -18,6 +18,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
@@ -31,6 +32,7 @@
 #include "butil/logging.h"
 #include "brpc/rdma/rdma_helper.h"
 #include "brpc/server.h"
+#include "scheduler_cpu_affinity.h"
 #include "brpc/channel.h"
 #include "bthread/bthread.h"
 #include "bvar/latency_recorder.h"
@@ -53,6 +55,8 @@ DEFINE_int32(qp_per_node, 1, "Number of physical RDMA QPs per simulated node");
 DEFINE_int32(user_scheduler_num, 1, "Number of user-space Socket-queue schedulers");
 DEFINE_int32(socket_worker_num, 0, "Maximum producer pthreads owning Socket queues; 0 grows with observed pthreads");
 DEFINE_int32(engine_request_depth, 32, "Maximum in-flight RPC requests per simulated QP endpoint");
+DEFINE_string(scheduler_cpu_set, "",
+              "Reserve physical CPU cores for user schedulers (auto or a CPU list)");
 DEFINE_string(connection_type, "single", "Connection type of the channel");
 DEFINE_string(protocol, "baidu_std", "Protocol type.");
 DEFINE_string(servers, "0.0.0.0:8002+0.0.0.0:8002", "IP Address of servers");
@@ -77,16 +81,19 @@ butil::atomic<bool> g_stop(false);
 butil::atomic<int> g_rpc_errors(0);
 
 butil::atomic<int64_t> g_token(10000);
+std::vector<unsigned> g_scheduler_cpus;
 
 class UserSchedulerMode {
 public:
     UserSchedulerMode(int node_num, int qp_per_node, int scheduler_num,
-                      int worker_num, int request_depth)
+                      int worker_num, int request_depth,
+                      const std::vector<unsigned>& scheduler_cpus)
         : _node_num(node_num)
         , _qp_per_node(qp_per_node)
         , _scheduler_num(scheduler_num)
         , _worker_limit(worker_num)
         , _request_depth(request_depth)
+        , _scheduler_cpus(scheduler_cpus)
         , _stopping(false) {}
 
     ~UserSchedulerMode() { Stop(); }
@@ -169,8 +176,19 @@ public:
             _schedulers[scheduler_id].reset(new Scheduler);
         }
 
+        std::vector<std::future<bool> > startup;
+        startup.reserve(_scheduler_num);
         for (int i = 0; i < _scheduler_num; ++i) {
+            startup.push_back(_schedulers[i]->affinity_startup.get_future());
             _schedulers[i]->thread = std::thread(&UserSchedulerMode::Run, this, i);
+        }
+        for (size_t i = 0; i < startup.size(); ++i) {
+            if (!startup[i].get()) {
+                LOG(ERROR) << "Failed to start scheduler thread " << i
+                           << " with its reserved CPU affinity";
+                Stop();
+                return -1;
+            }
         }
         return 0;
     }
@@ -295,6 +313,7 @@ private:
         std::thread thread;
         std::mutex wake_mutex;
         std::condition_variable wake;
+        std::promise<bool> affinity_startup;
         uint64_t wake_epoch{0};
         size_t cursor{0};
     };
@@ -342,6 +361,13 @@ private:
 
     void Run(int scheduler_id) {
         Scheduler* scheduler = _schedulers[scheduler_id].get();
+        const bool affinity_ok = _scheduler_cpus.empty() ||
+            rdma_performance::BindCurrentThreadToSchedulerCpu(
+                static_cast<size_t>(scheduler_id), _scheduler_cpus);
+        scheduler->affinity_startup.set_value(affinity_ok);
+        if (!affinity_ok) {
+            return;
+        }
         for (;;) {
             uint64_t observed_epoch;
             {
@@ -403,6 +429,7 @@ private:
     const int _scheduler_num;
     const int _worker_limit;
     const int _request_depth;
+    const std::vector<unsigned> _scheduler_cpus;
     size_t _max_worker_sets{0};
     std::atomic<uint64_t> _route_cursor{0};
     std::atomic<bool> _stopping;
@@ -685,7 +712,7 @@ void Test(int thread_num, int attachment_size) {
         scheduler_mode.reset(new UserSchedulerMode(
             FLAGS_simulated_node_num, FLAGS_qp_per_node,
             FLAGS_user_scheduler_num, FLAGS_socket_worker_num,
-            FLAGS_engine_request_depth));
+            FLAGS_engine_request_depth, g_scheduler_cpus));
         if (scheduler_mode->Init() != 0) {
             exit(1);
         }
@@ -789,6 +816,13 @@ void Test(int thread_num, int attachment_size) {
 
 int main(int argc, char* argv[]) {
     GFLAGS_NAMESPACE::ParseCommandLineFlags(&argc, &argv, true);
+
+    if (FLAGS_socket_scheduler && !FLAGS_scheduler_cpu_set.empty() &&
+        !rdma_performance::ConfigureSchedulerCpuSet(
+            FLAGS_scheduler_cpu_set, FLAGS_user_scheduler_num,
+            &g_scheduler_cpus)) {
+        return 1;
+    }
 
     // Initialize RDMA environment in advance.
     if (FLAGS_use_rdma) {
